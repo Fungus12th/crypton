@@ -17,9 +17,18 @@ if %errorlevel% neq 0 (
 )
 
 echo.
-echo [2/3] Installing dependencies...
-python -m pip install --upgrade pip
-python -m pip install -e . pyinstaller customtkinter pillow wsgidav cheroot argon2-cffi cryptography typer rich google-api-python-client google-auth-oauthlib google-auth-httplib2
+echo [2/3] Checking & installing dependencies...
+python -c "import PyInstaller, customtkinter, PIL, wsgidav, cheroot, argon2, cryptography, typer, rich, googleapiclient, google_auth_oauthlib, pytest" >nul 2>&1
+if %errorlevel% neq 0 (
+    python -m pip install --upgrade pip
+    python -m pip install -e . pytest pyinstaller customtkinter pillow wsgidav cheroot argon2-cffi cryptography typer rich google-api-python-client google-auth-oauthlib google-auth-httplib2
+    if %errorlevel% neq 0 (
+        echo Retrying pip install with --break-system-packages for externally-managed Python...
+        python -m pip install --break-system-packages -e . pytest pyinstaller customtkinter pillow wsgidav cheroot argon2-cffi cryptography typer rich google-api-python-client google-auth-oauthlib google-auth-httplib2
+    )
+) else (
+    echo All required Python packages are already installed!
+)
 
 echo.
 echo [3/3] Compiling standalone Windows binary with PyInstaller...

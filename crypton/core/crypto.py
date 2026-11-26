@@ -344,7 +344,9 @@ class FlushTracker:
     def file_done(self):
         with self._lock:
             self.active_files_pending = max(0, self.active_files_pending - 1)
-            if self.chunks_completed >= self.total_chunks_queued and self.active_files_pending == 0:
+            if self.active_files_pending == 0 or (
+                self.chunks_completed >= self.total_chunks_queued and self.active_files_pending == 0
+            ):
                 self.reset()
 
     def reset(self):

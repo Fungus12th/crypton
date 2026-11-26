@@ -436,12 +436,13 @@ class GDriveSync:
         }
 
     def clean_empty_remote_folders(self, data_folder_id: str) -> None:
-        """Remove any subfolders under data_folder_id that contain 0 files."""
+        """Recursively remove any subfolders under data_folder_id that contain 0 files."""
         service = self.get_service()
         q = f"'{data_folder_id}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
         res = service.files().list(q=q, spaces="drive", fields="files(id, name)").execute()
         for folder in res.get("files", []):
             f_id = folder["id"]
+            self.clean_empty_remote_folders(f_id)
             child_q = f"'{f_id}' in parents and trashed = false"
             c_res = service.files().list(q=child_q, spaces="drive", fields="files(id)", pageSize=1).execute()
             if not c_res.get("files", []):
@@ -475,7 +476,7 @@ class GDriveSync:
         root_id, data_id = self.get_or_create_remote_folders()
         self.clean_erroneous_flat_chunks(data_id)
 
-        # 1. Upload Header and Manifest (Local is Master)
+        # 1. Upload Header, Manifest, and optional Dirs list (Local is Master)
         if progress_callback:
             progress_callback("Syncing encrypted vault header...", 5, 100)
         self.upload_or_update_file(header_path, os.path.basename(header_path), root_id)
@@ -483,6 +484,10 @@ class GDriveSync:
         if progress_callback:
             progress_callback("Syncing encrypted manifest...", 10, 100)
         self.upload_or_update_file(manifest_path, os.path.basename(manifest_path), root_id)
+
+        dirs_path = VaultManager.get_dirs_path(drive_path)
+        if os.path.isfile(dirs_path):
+            self.upload_or_update_file(dirs_path, os.path.basename(dirs_path), root_id)
 
         # 2. Calculate Delta
         if progress_callback:
@@ -598,6 +603,21 @@ class GDriveSync:
             file_id = files[0]["id"]
             dest_path = os.path.join(crypton_dir, filename)
             self.download_file_by_id(file_id, dest_path)
+
+        # Download optional encrypted empty-folder index (dirs.enc) if present, else remove stale local copy
+        dirs_local_path = VaultManager.get_dirs_path(target_drive_path)
+        dirs_name = os.path.basename(dirs_local_path)
+        dirs_q = f"name = '{dirs_name}' and '{root_id}' in parents and trashed = false"
+        dirs_res = service.files().list(q=dirs_q, spaces="drive", fields="files(id)").execute()
+        dirs_files = dirs_res.get("files", [])
+        with VaultManager._get_vault_lock(target_drive_path):
+            if dirs_files:
+                self.download_file_by_id(dirs_files[0]["id"], dirs_local_path)
+            elif os.path.isfile(dirs_local_path):
+                try:
+                    os.remove(dirs_local_path)
+                except OSError:
+                    pass
 
         # 2. Calculate Delta
         remote_chunks = self.list_remote_chunks(data_id)

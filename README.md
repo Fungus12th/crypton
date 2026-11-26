@@ -32,6 +32,11 @@ Behind the scenes, files are chunked and encrypted on the fly using **AES-256-GC
 
 ## 🚀 Key Features
 
+### In-App Explorer GUI & 50 MB WebDAV Limit Bypass
+Upon unlocking, Crypton launches a built-in **File Explorer UI** (`Tiles` & `Details` views, breadcrumb bar, Quick Access & folder tree sidebar, search, keyboard shortcuts, and encrypted empty-folder tracking via `dirs.enc`) alongside the mounted OS drive:
+- On Windows, the built-in WebClient redirector enforces a default **50 MB read cap** (`0x800700DF`) when apps read directly from `Z:\`.
+- When a transfer over `Z:\` exceeds `FileSizeLimitInBytes`, Crypton detects it automatically, brings the Explorer window forward highlighting the file, and lets you **Open** or **Export** files of any size directly through 64 KB AES-256-GCM chunk streaming with zero size limit.
+
 ### Zero-Footprint WebDAV Streaming (Windows)
 Replaces legacy upfront drive unpacking. Crypton hosts an in-memory WebDAV server bound to an ephemeral loopback port (`127.0.0.1:0`). When you unlock your vault, files are **never** decrypted upfront to the host `C:\` drive. Directory trees and metadata are read directly from memory, and 64 KB AES-256-GCM chunks are decrypted on-demand only when a file or media stream is requested.
 
@@ -76,7 +81,7 @@ Crypton does not claim to magically alter the physical write limits of flash sil
 | **Key Wrapping** | **AES-256-GCM** | 96-bit unique IV, 128-bit authentication tag |
 | **Per-File Key Derivation** | **HKDF-SHA256** | Salted with unique File UUID, derived from MVK |
 | **Data Block Encryption** | **AES-256-GCM (64 KB Chunks)** | Per-chunk monotonic nonce counter + chunk index AAD |
-| **Manifest Security** | Encrypted JSON (`manifest.enc`) | Signed and authenticated with dedicated manifest sub-key |
+| **Manifest & Folders** | Encrypted JSON (`manifest.enc`, `dirs.enc`) | Authenticated with dedicated manifest sub-key |
 | **Memory Security** | Volatile RAM Only | Master keys and OAuth tokens purged on vault lock and window close |
 
 ---

@@ -15,6 +15,7 @@ hiddenimports = [
     'crypton.sync.gdrive',
     'crypton.ui',
     'crypton.ui.gui',
+    'crypton.ui.explorer',
     'crypton.ui.cli',
     'argon2',
     '_argon2_cffi_bindings',

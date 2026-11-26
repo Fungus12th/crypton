@@ -15,9 +15,11 @@ from crypton.core.crypto import (
     unwrap_key,
     derive_file_key,
     encrypt_file,
+    encrypt_stream,
     decrypt_file,
     SALT_LEN,
     KEY_LEN,
+    CHUNK_SIZE,
     DEFAULT_TIME_COST,
     DEFAULT_MEMORY_COST,
     DEFAULT_PARALLELISM,
@@ -28,6 +30,7 @@ CRYPTON_DIR = ".crypton"
 HEADER_NAME = "vault.header"
 DATA_DIR = "data"
 MANIFEST_NAME = "manifest.enc"
+DIRS_NAME = "dirs.enc"
 README_NAME = "README_HOW_TO_UNLOCK.txt"
 
 README_TEXT = """=============================================================
@@ -37,7 +40,7 @@ This drive is protected with Crypton encryption.
 
 To unlock your files:
 - On Linux: Run './crypton-linux unlock .' or use the Crypton GUI.
-- On Windows: Run 'crypton-windows.exe unlock .'
+- On Windows: Run 'Crypton.exe' (or 'crypton-windows.exe unlock .')
 - On CLI: Use 'crypton unlock <mount_path>'
 
 Your files are encrypted using Argon2id and AES-256-GCM.
@@ -57,6 +60,18 @@ class InvalidPasswordError(VaultError):
 
 
 class VaultManager:
+    _vault_locks_guard = threading.Lock()
+    _vault_locks: Dict[str, threading.RLock] = {}
+
+    @classmethod
+    def _get_vault_lock(cls, drive_path: str) -> threading.RLock:
+        key = os.path.normcase(os.path.abspath(drive_path))
+        with cls._vault_locks_guard:
+            lock = cls._vault_locks.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                cls._vault_locks[key] = lock
+            return lock
     @staticmethod
     def get_crypton_dir(drive_path: str) -> str:
         return os.path.join(drive_path, CRYPTON_DIR)
@@ -72,6 +87,10 @@ class VaultManager:
     @staticmethod
     def get_manifest_path(drive_path: str) -> str:
         return os.path.join(drive_path, CRYPTON_DIR, MANIFEST_NAME)
+
+    @staticmethod
+    def get_dirs_path(drive_path: str) -> str:
+        return os.path.join(drive_path, CRYPTON_DIR, DIRS_NAME)
 
     @classmethod
     def is_vault(cls, drive_path: str) -> bool:
@@ -229,37 +248,57 @@ class VaultManager:
 
     @classmethod
     def _load_manifest(cls, drive_path: str, mvk: bytes) -> Dict[str, Any]:
-        manifest_path = cls.get_manifest_path(drive_path)
-        if not os.path.isfile(manifest_path):
-            return {}
+        with cls._get_vault_lock(drive_path):
+            manifest_path = cls.get_manifest_path(drive_path)
+            if not os.path.isfile(manifest_path):
+                return {}
 
-        with open(manifest_path, "rb") as f:
-            data = f.read()
+            with open(manifest_path, "rb") as f:
+                data = f.read()
 
-        if len(data) < 12:
-            return {}
+            if len(data) < 12:
+                return {}
 
-        nonce = data[:12]
-        ciphertext = data[12:]
-        aesgcm = AESGCM(cls._manifest_key(mvk))
-        try:
-            plaintext = aesgcm.decrypt(nonce, ciphertext, None)
-            return json.loads(plaintext.decode("utf-8"))
-        except (InvalidTag, json.JSONDecodeError):
-            raise VaultError("Failed to decrypt or parse vault manifest.")
+            nonce = data[:12]
+            ciphertext = data[12:]
+            aesgcm = AESGCM(cls._manifest_key(mvk))
+            try:
+                plaintext = aesgcm.decrypt(nonce, ciphertext, None)
+                return json.loads(plaintext.decode("utf-8"))
+            except (InvalidTag, json.JSONDecodeError):
+                raise VaultError("Failed to decrypt or parse vault manifest.")
 
     @classmethod
     def _save_manifest(cls, drive_path: str, mvk: bytes, manifest: Dict[str, Any]) -> None:
-        manifest_path = cls.get_manifest_path(drive_path)
-        nonce = os.urandom(12)
-        aesgcm = AESGCM(cls._manifest_key(mvk))
-        plaintext = json.dumps(manifest, indent=2).encode("utf-8")
-        ciphertext = aesgcm.encrypt(nonce, plaintext, None)
+        with cls._get_vault_lock(drive_path):
+            manifest_path = cls.get_manifest_path(drive_path)
+            nonce = os.urandom(12)
+            aesgcm = AESGCM(cls._manifest_key(mvk))
+            plaintext = json.dumps(manifest, indent=2).encode("utf-8")
+            ciphertext = aesgcm.encrypt(nonce, plaintext, None)
 
-        tmp_path = manifest_path + ".tmp"
-        with open(tmp_path, "wb") as f:
-            f.write(nonce + ciphertext)
-        os.replace(tmp_path, manifest_path)
+            tmp_path = f"{manifest_path}.{threading.get_ident()}.tmp"
+            with open(tmp_path, "wb") as f:
+                f.write(nonce + ciphertext)
+            os.replace(tmp_path, manifest_path)
+
+    @classmethod
+    def _remove_encrypted_block(cls, data_dir: str, record: Optional[Dict[str, Any]], exclude_path: str = "") -> None:
+        """Delete encrypted chunk files associated with a manifest record if present."""
+        if not record:
+            return
+        file_id = record.get("file_id", "")
+        candidates = []
+        if record.get("enc_rel_path"):
+            candidates.append(os.path.join(data_dir, record["enc_rel_path"]))
+        if file_id:
+            candidates.append(os.path.join(data_dir, file_id))
+        for path in candidates:
+            if path and path != exclude_path and os.path.isfile(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
     @classmethod
     def list_files(cls, drive_path: str, mvk: bytes) -> List[Dict[str, Any]]:
@@ -289,8 +328,9 @@ class VaultManager:
         mvk: bytes,
         src_file_path: str,
         vault_rel_path: Optional[str] = None,
+        progress_callback: Optional[Callable[[int, int], None]] = None,
     ) -> Dict[str, Any]:
-        """Encrypt and import an external file into the vault."""
+        """Encrypt and import an external file into the vault (single-pass hash + encrypt)."""
         if not os.path.isfile(src_file_path):
             raise FileNotFoundError(f"Source file not found: {src_file_path}")
 
@@ -298,7 +338,7 @@ class VaultManager:
             vault_rel_path = os.path.basename(src_file_path)
 
         # Standardize path separators
-        vault_rel_path = vault_rel_path.replace("\\", "/").lstrip("/")
+        vault_rel_path = vault_rel_path.replace("\\", "/").strip("/")
 
         file_id = uuid.uuid4().hex
         enc_rel = cls._get_encrypted_rel_path(mvk, vault_rel_path, file_id)
@@ -308,17 +348,35 @@ class VaultManager:
         # Derive unique file key
         file_key = derive_file_key(mvk, file_id)
 
-        # Compute SHA-256 hash of original file for integrity / sync checking
-        sha256 = hashlib.sha256()
-        with open(src_file_path, "rb") as f:
-            while chunk := f.read(65536):
-                sha256.update(chunk)
-
         orig_size = os.path.getsize(src_file_path)
         orig_mtime = os.path.getmtime(src_file_path)
+        sha256 = hashlib.sha256()
 
-        # Encrypt with chunked AES-GCM
-        encrypt_file(src_file_path, dst_encrypted_path, file_key)
+        class _HashingStream:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def read(self, n=-1):
+                data = self._inner.read(n)
+                if data:
+                    sha256.update(data)
+                return data
+
+        def _on_chunk(chunk_idx: int, _enc_len: int):
+            if progress_callback:
+                done = min(orig_size, (chunk_idx + 1) * CHUNK_SIZE) if orig_size > 0 else 0
+                progress_callback(done, orig_size)
+
+        try:
+            with open(src_file_path, "rb", buffering=256 * 1024) as f_in, open(dst_encrypted_path, "wb", buffering=256 * 1024) as f_out:
+                encrypt_stream(_HashingStream(f_in), f_out, file_key, chunk_callback=_on_chunk)
+        except Exception:
+            if os.path.isfile(dst_encrypted_path):
+                try:
+                    os.remove(dst_encrypted_path)
+                except OSError:
+                    pass
+            raise
 
         record = {
             "file_id": file_id,
@@ -330,10 +388,14 @@ class VaultManager:
             "encrypted_at": time.time(),
         }
 
-        # Update manifest
-        manifest = cls._load_manifest(drive_path, mvk)
-        manifest[vault_rel_path] = record
-        cls._save_manifest(drive_path, mvk, manifest)
+        # Update manifest atomically and clean up any overwritten encrypted block
+        data_dir = cls.get_data_dir(drive_path)
+        with cls._get_vault_lock(drive_path):
+            manifest = cls._load_manifest(drive_path, mvk)
+            old_rec = manifest.get(vault_rel_path)
+            manifest[vault_rel_path] = record
+            cls._save_manifest(drive_path, mvk, manifest)
+            cls._remove_encrypted_block(data_dir, old_rec, exclude_path=dst_encrypted_path)
 
         return record
 
@@ -388,10 +450,23 @@ class VaultManager:
         src_dir_path = os.path.abspath(src_dir_path)
         base_parent = os.path.dirname(src_dir_path)
 
-        # 1. Pre-scan total files and total bytes
+        # 1. Pre-scan total files, directories (including empty ones), and total bytes
         all_files = []
+        discovered_dirs = set()
         total_bytes = 0
-        for root, _, files in os.walk(src_dir_path):
+        root_dir_rel = os.path.basename(src_dir_path)
+        base_rel_clean = (vault_base_rel or "").replace("\\", "/").strip("/")
+        top_vault_dir = f"{base_rel_clean}/{root_dir_rel}".strip("/") if base_rel_clean else root_dir_rel
+        if top_vault_dir:
+            discovered_dirs.add(top_vault_dir)
+
+        for root, dirs, files in os.walk(src_dir_path):
+            for d in dirs:
+                full_d = os.path.join(root, d)
+                rel_d = os.path.relpath(full_d, base_parent).replace("\\", "/").strip("/")
+                full_rel_d = f"{base_rel_clean}/{rel_d}".strip("/") if base_rel_clean else rel_d
+                if full_rel_d:
+                    discovered_dirs.add(full_rel_d)
             for file in files:
                 full_src = os.path.join(root, file)
                 try:
@@ -402,33 +477,56 @@ class VaultManager:
                     continue
 
         total_files = len(all_files)
-        manifest = cls._load_manifest(drive_path, mvk)
         records = []
+        pending_records: Dict[str, Dict[str, Any]] = {}
         bytes_processed = 0
+        data_dir = cls.get_data_dir(drive_path)
+
+        def _flush_batch():
+            if not pending_records:
+                return
+            with cls._get_vault_lock(drive_path):
+                manifest = cls._load_manifest(drive_path, mvk)
+                for rel_k, rec in pending_records.items():
+                    old_rec = manifest.get(rel_k)
+                    manifest[rel_k] = rec
+                    if old_rec:
+                        new_enc = os.path.join(data_dir, rec.get("enc_rel_path", rec["file_id"]))
+                        cls._remove_encrypted_block(data_dir, old_rec, exclude_path=new_enc)
+                cls._save_manifest(drive_path, mvk, manifest)
+            pending_records.clear()
 
         for idx, (full_src, f_size) in enumerate(all_files, start=1):
             if cancel_event and cancel_event.is_set():
                 break
 
-            rel_to_parent = os.path.relpath(full_src, base_parent).replace("\\", "/").lstrip("/")
-            vault_rel = os.path.join(vault_base_rel, rel_to_parent).replace("\\", "/").lstrip("/") if vault_base_rel else rel_to_parent
+            rel_to_parent = os.path.relpath(full_src, base_parent).replace("\\", "/").strip("/")
+            vault_rel = f"{base_rel_clean}/{rel_to_parent}".strip("/") if base_rel_clean else rel_to_parent
 
             if progress_callback:
                 progress_callback(idx, total_files, vault_rel, bytes_processed, total_bytes)
 
             file_id = uuid.uuid4().hex
             enc_rel = cls._get_encrypted_rel_path(mvk, vault_rel, file_id)
-            dst_encrypted_path = os.path.join(cls.get_data_dir(drive_path), enc_rel)
+            dst_encrypted_path = os.path.join(data_dir, enc_rel)
             os.makedirs(os.path.dirname(dst_encrypted_path), exist_ok=True)
             file_key = derive_file_key(mvk, file_id)
 
             sha256 = hashlib.sha256()
-            with open(full_src, "rb") as f:
-                while chunk := f.read(65536):
-                    sha256.update(chunk)
+            try:
+                with open(full_src, "rb") as f:
+                    while chunk := f.read(65536):
+                        sha256.update(chunk)
 
-            orig_mtime = os.path.getmtime(full_src)
-            encrypt_file(full_src, dst_encrypted_path, file_key)
+                orig_mtime = os.path.getmtime(full_src)
+                encrypt_file(full_src, dst_encrypted_path, file_key)
+            except Exception:
+                if os.path.isfile(dst_encrypted_path):
+                    try:
+                        os.remove(dst_encrypted_path)
+                    except OSError:
+                        pass
+                raise
 
             record = {
                 "file_id": file_id,
@@ -439,15 +537,23 @@ class VaultManager:
                 "sha256": sha256.hexdigest(),
                 "encrypted_at": time.time(),
             }
-            manifest[vault_rel] = record
+            pending_records[vault_rel] = record
             records.append(record)
             bytes_processed += f_size
 
             # Incremental checkpoint: save manifest every 10 files (or final) so interruptions don't lose work
             if idx % 10 == 0:
-                cls._save_manifest(drive_path, mvk, manifest)
+                _flush_batch()
 
-        cls._save_manifest(drive_path, mvk, manifest)
+        _flush_batch()
+        if discovered_dirs and not (cancel_event and cancel_event.is_set()):
+            with cls._get_vault_lock(drive_path):
+                dirs_set = cls._load_dirs(drive_path, mvk)
+                for d in discovered_dirs:
+                    parts = d.split("/")
+                    for i in range(1, len(parts) + 1):
+                        dirs_set.add("/".join(parts[:i]))
+                cls._save_dirs(drive_path, mvk, dirs_set)
         return records
 
     @classmethod
@@ -461,21 +567,39 @@ class VaultManager:
         cancel_event: Optional[threading.Event] = None,
     ) -> tuple[int, List[str]]:
         """Extract a single file OR an entire folder hierarchy. Returns (extracted_count, missing_files)."""
-        vault_rel_path = vault_rel_path.replace("\\", "/").lstrip("/")
-        manifest = cls._load_manifest(drive_path, mvk)
+        vault_rel_path = vault_rel_path.replace("\\", "/").strip("/")
+        with cls._get_vault_lock(drive_path):
+            manifest = cls._load_manifest(drive_path, mvk)
+            all_dirs = cls.get_all_dirs(drive_path, mvk, manifest=manifest)
 
         target_files = []
+        target_dirs = []
         if vault_rel_path in manifest:
             target_files = [(vault_rel_path, os.path.join(dest_dir, os.path.basename(vault_rel_path)))]
         else:
-            prefix = vault_rel_path.rstrip("/") + "/"
+            prefix = vault_rel_path + "/" if vault_rel_path else ""
             matching = [f for f in manifest.keys() if f.startswith(prefix)]
-            if not matching:
+            matching_dirs = [d for d in sorted(all_dirs) if d == vault_rel_path or d.startswith(prefix)]
+            if not matching and not matching_dirs:
                 raise FileNotFoundError(f"No file or folder matching '{vault_rel_path}' found in vault.")
+            root_folder_name = os.path.basename(vault_rel_path) if vault_rel_path else ""
+            for d in matching_dirs:
+                if d == vault_rel_path:
+                    target_dirs.append(os.path.join(dest_dir, root_folder_name))
+                else:
+                    sub_d = d[len(prefix):]
+                    target_dirs.append(os.path.join(dest_dir, root_folder_name, *sub_d.split("/")))
             for rel in matching:
                 sub_rel = rel[len(prefix):]
-                target_out = os.path.join(dest_dir, os.path.basename(vault_rel_path.rstrip("/")), sub_rel)
+                target_out = (
+                    os.path.join(dest_dir, root_folder_name, *sub_rel.split("/"))
+                    if root_folder_name
+                    else os.path.join(dest_dir, *sub_rel.split("/"))
+                )
                 target_files.append((rel, target_out))
+
+        for d_out in target_dirs:
+            os.makedirs(d_out, exist_ok=True)
 
         total = len(target_files)
         count = 0
@@ -500,71 +624,194 @@ class VaultManager:
     @classmethod
     def delete_path(cls, drive_path: str, mvk: bytes, vault_rel_path: str) -> int:
         """Delete a file or entire folder from the vault and disk cleanly."""
-        vault_rel_path = vault_rel_path.replace("\\", "/").lstrip("/")
-        manifest = cls._load_manifest(drive_path, mvk)
-
-        to_delete = []
-        if vault_rel_path in manifest:
-            to_delete = [vault_rel_path]
-        else:
-            prefix = vault_rel_path.rstrip("/") + "/"
-            to_delete = [f for f in manifest.keys() if f.startswith(prefix)]
-
-        if not to_delete:
+        vault_rel_path = vault_rel_path.replace("\\", "/").strip("/")
+        if not vault_rel_path:
             return 0
+        with cls._get_vault_lock(drive_path):
+            manifest = cls._load_manifest(drive_path, mvk)
 
-        data_dir = cls.get_data_dir(drive_path)
-        deleted_count = 0
+            to_delete = []
+            if vault_rel_path in manifest:
+                to_delete = [vault_rel_path]
+            else:
+                prefix = vault_rel_path.rstrip("/") + "/"
+                to_delete = [f for f in manifest.keys() if f.startswith(prefix)]
 
-        for rel in to_delete:
-            record = manifest.pop(rel, None)
-            if record:
-                enc_rel = record.get("enc_rel_path", record.get("file_id"))
-                enc_file = os.path.join(data_dir, enc_rel)
-                if os.path.isfile(enc_file):
-                    try:
-                        os.remove(enc_file)
-                    except OSError:
-                        pass
-                # Check legacy flat path
-                flat_file = os.path.join(data_dir, record.get("file_id", ""))
-                if os.path.isfile(flat_file):
-                    try:
-                        os.remove(flat_file)
-                    except OSError:
-                        pass
-                deleted_count += 1
+            dirs = cls._load_dirs(drive_path, mvk)
+            dirs_prefix = vault_rel_path.rstrip("/") + "/"
+            updated_dirs = {d for d in dirs if d != vault_rel_path.rstrip("/") and not d.startswith(dirs_prefix)}
+            dirs_removed = len(dirs) - len(updated_dirs)
 
-        cls._save_manifest(drive_path, mvk, manifest)
-        cls._clean_empty_dirs(data_dir)
-        return deleted_count
+            if not to_delete and dirs_removed == 0:
+                return 0
+
+            data_dir = cls.get_data_dir(drive_path)
+            deleted_count = 0
+
+            for rel in to_delete:
+                record = manifest.pop(rel, None)
+                if record:
+                    cls._remove_encrypted_block(data_dir, record)
+                    deleted_count += 1
+
+            if deleted_count > 0:
+                cls._save_manifest(drive_path, mvk, manifest)
+            if dirs_removed > 0:
+                cls._save_dirs(drive_path, mvk, updated_dirs)
+            cls._clean_empty_dirs(data_dir)
+            return deleted_count + (dirs_removed if deleted_count == 0 else 0)
+
+    @classmethod
+    def _load_dirs(cls, drive_path: str, mvk: bytes) -> set:
+        """Load encrypted list of explicit/empty virtual directories."""
+        with cls._get_vault_lock(drive_path):
+            dirs_path = cls.get_dirs_path(drive_path)
+            if not os.path.isfile(dirs_path):
+                return set()
+            try:
+                with open(dirs_path, "rb") as f:
+                    data = f.read()
+                if len(data) < 12:
+                    return set()
+                aesgcm = AESGCM(cls._manifest_key(mvk))
+                raw = aesgcm.decrypt(data[:12], data[12:], None)
+                parsed = json.loads(raw.decode("utf-8"))
+                return {str(d).replace("\\", "/").strip("/") for d in parsed if str(d).strip("/")}
+            except Exception:
+                return set()
+
+    @classmethod
+    def _save_dirs(cls, drive_path: str, mvk: bytes, dirs: set) -> None:
+        """Persist explicit virtual directories encrypted alongside manifest.enc."""
+        with cls._get_vault_lock(drive_path):
+            dirs_path = cls.get_dirs_path(drive_path)
+            os.makedirs(os.path.dirname(dirs_path), exist_ok=True)
+            nonce = os.urandom(12)
+            aesgcm = AESGCM(cls._manifest_key(mvk))
+            payload = json.dumps(sorted(d.strip("/") for d in dirs if d.strip("/"))).encode("utf-8")
+            ciphertext = aesgcm.encrypt(nonce, payload, None)
+            tmp_path = f"{dirs_path}.{threading.get_ident()}.tmp"
+            with open(tmp_path, "wb") as f:
+                f.write(nonce + ciphertext)
+            os.replace(tmp_path, dirs_path)
+
+    @classmethod
+    def get_all_dirs(cls, drive_path: str, mvk: bytes, manifest: Optional[Dict[str, Any]] = None) -> set:
+        """Return all directory paths derived from manifest files plus explicit dirs."""
+        with cls._get_vault_lock(drive_path):
+            m = manifest if manifest is not None else cls._load_manifest(drive_path, mvk)
+            dirs = cls._load_dirs(drive_path, mvk)
+        for rel in m.keys():
+            parts = rel.strip("/").split("/")
+            for i in range(1, len(parts)):
+                dirs.add("/".join(parts[:i]))
+        return dirs
+
+    @classmethod
+    def create_folder(cls, drive_path: str, mvk: bytes, rel_dir: str) -> str:
+        """Create and persist a virtual directory (and its parents) in dirs.enc."""
+        clean = rel_dir.replace("\\", "/").strip("/")
+        if not clean:
+            return ""
+        with cls._get_vault_lock(drive_path):
+            dirs = cls._load_dirs(drive_path, mvk)
+            parts = clean.split("/")
+            for i in range(1, len(parts) + 1):
+                dirs.add("/".join(parts[:i]))
+            cls._save_dirs(drive_path, mvk, dirs)
+        return clean
+
+    @classmethod
+    def rename_path(cls, drive_path: str, mvk: bytes, old_rel: str, new_rel: str) -> int:
+        """Rename a file or entire folder tree inside the encrypted vault manifest and dirs."""
+        old_clean = old_rel.replace("\\", "/").strip("/")
+        new_clean = new_rel.replace("\\", "/").strip("/")
+        if not old_clean or not new_clean or old_clean == new_clean:
+            return 0
+        if new_clean.startswith(old_clean + "/"):
+            raise VaultError(f"Cannot move or rename '{old_clean}' inside itself ('{new_clean}').")
+
+        with cls._get_vault_lock(drive_path):
+            manifest = cls._load_manifest(drive_path, mvk)
+            dirs = cls._load_dirs(drive_path, mvk)
+            all_dirs = cls.get_all_dirs(drive_path, mvk, manifest=manifest)
+            moved_count = 0
+
+            if old_clean in manifest:
+                if new_clean in manifest or new_clean in all_dirs:
+                    raise VaultError(f"Destination '{new_clean}' already exists.")
+                rec = manifest.pop(old_clean)
+                rec["rel_path"] = new_clean
+                manifest[new_clean] = rec
+                moved_count = 1
+            else:
+                if new_clean in manifest or new_clean in all_dirs or any(k.startswith(new_clean + "/") for k in manifest):
+                    raise VaultError(f"Destination '{new_clean}' already exists.")
+                prefix = old_clean + "/"
+                new_prefix = new_clean + "/"
+                matching = [k for k in list(manifest.keys()) if k.startswith(prefix)]
+                for k in matching:
+                    target_k = new_prefix + k[len(prefix):]
+                    if target_k in manifest:
+                        raise VaultError(f"Destination '{target_k}' already exists.")
+                for k in matching:
+                    target_k = new_prefix + k[len(prefix):]
+                    rec = manifest.pop(k)
+                    rec["rel_path"] = target_k
+                    manifest[target_k] = rec
+                    moved_count += 1
+
+            # Update tracked directories too
+            new_dirs = set()
+            dir_prefix = old_clean + "/"
+            dir_changed = False
+            for d in dirs:
+                if d == old_clean:
+                    new_dirs.add(new_clean)
+                    dir_changed = True
+                elif d.startswith(dir_prefix):
+                    new_dirs.add(new_clean + "/" + d[len(dir_prefix):])
+                    dir_changed = True
+                else:
+                    new_dirs.add(d)
+
+            if old_clean not in manifest and moved_count == 0 and not dir_changed:
+                return 0
+
+            if moved_count > 0:
+                cls._save_manifest(drive_path, mvk, manifest)
+            if dir_changed:
+                cls._save_dirs(drive_path, mvk, new_dirs)
+
+            return moved_count + (1 if dir_changed and moved_count == 0 else 0)
 
     @classmethod
     def verify_and_repair_vault(cls, drive_path: str, mvk: bytes) -> Dict[str, Any]:
         """Self-heal the vault by removing manifest entries whose encrypted data blocks are missing."""
-        manifest = cls._load_manifest(drive_path, mvk)
-        data_dir = cls.get_data_dir(drive_path)
+        with cls._get_vault_lock(drive_path):
+            manifest = cls._load_manifest(drive_path, mvk)
+            data_dir = cls.get_data_dir(drive_path)
 
-        cleaned_records = []
-        for rel_path, record in list(manifest.items()):
-            file_id = record.get("file_id", "")
-            enc_rel = record.get("enc_rel_path", file_id)
-            enc_path = os.path.join(data_dir, enc_rel)
-            flat_path = os.path.join(data_dir, file_id)
+            cleaned_records = []
+            for rel_path, record in list(manifest.items()):
+                file_id = record.get("file_id", "")
+                enc_rel = record.get("enc_rel_path", file_id)
+                enc_path = os.path.join(data_dir, enc_rel)
+                flat_path = os.path.join(data_dir, file_id)
 
-            if not os.path.isfile(enc_path) and not os.path.isfile(flat_path):
-                cleaned_records.append(rel_path)
-                del manifest[rel_path]
+                if not os.path.isfile(enc_path) and not os.path.isfile(flat_path):
+                    cleaned_records.append(rel_path)
+                    del manifest[rel_path]
 
-        if cleaned_records:
-            cls._save_manifest(drive_path, mvk, manifest)
+            if cleaned_records:
+                cls._save_manifest(drive_path, mvk, manifest)
 
-        cls._clean_empty_dirs(data_dir)
-        return {
-            "cleaned_count": len(cleaned_records),
-            "cleaned_records": cleaned_records,
-            "remaining_files": len(manifest),
-        }
+            cls._clean_empty_dirs(data_dir)
+            return {
+                "cleaned_count": len(cleaned_records),
+                "cleaned_records": cleaned_records,
+                "remaining_files": len(manifest),
+            }
 
     @classmethod
     def _clean_empty_dirs(cls, directory: str) -> None:
