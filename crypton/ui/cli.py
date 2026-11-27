@@ -1,4 +1,5 @@
 import os
+import gc
 import sys
 import datetime
 from typing import Optional
@@ -89,7 +90,7 @@ def info(
     with open(header_path, "rb") as f:
         header = VaultHeader.deserialize(f.read())
 
-    created_dt = datetime.datetime.fromtimestamp(header.created_at).strftime("%Y-%m-%d %H:%M:%S")
+    created_dt = datetime.datetime.fromtimestamp(header.created_at).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
 
     table = Table(title="Crypton Vault Metadata", border_style="cyan")
     table.add_column("Property", style="bold yellow")
@@ -121,6 +122,7 @@ def unlock(
     password = typer.prompt("Enter master vault password", hide_input=True)
 
     with console.status("[bold green]Verifying password with Argon2id..."):
+        mvk = None
         try:
             mvk = VaultManager.unlock_vault(abs_path, password)
             console.print(f"[bold green]✔ Password verified! Master Vault Key successfully unwrapped in RAM.[/bold green]")
@@ -130,6 +132,9 @@ def unlock(
         except Exception as e:
             console.print(f"[bold red]✖ Error: {e}[/bold red]")
             raise typer.Exit(code=1)
+        finally:
+            mvk = None
+            gc.collect()
 
 
 @app.command()
@@ -150,22 +155,27 @@ def add(
 
     password = typer.prompt("Enter master vault password", hide_input=True)
 
+    mvk = None
     try:
-        mvk = VaultManager.unlock_vault(abs_drive, password)
-    except InvalidPasswordError:
-        console.print("[bold red]✖ Access Denied: Incorrect password.[/bold red]")
-        raise typer.Exit(code=1)
+        try:
+            mvk = VaultManager.unlock_vault(abs_drive, password)
+        except InvalidPasswordError:
+            console.print("[bold red]✖ Access Denied: Incorrect password.[/bold red]")
+            raise typer.Exit(code=1)
 
-    with console.status(f"[bold green]Encrypting '{src_file}' into vault data blocks..."):
-        record = VaultManager.add_file(abs_drive, mvk, src_file, as_path)
+        with console.status(f"[bold green]Encrypting '{src_file}' into vault data blocks..."):
+            record = VaultManager.add_file(abs_drive, mvk, src_file, as_path)
 
-    console.print(
-        f"[green]✔ Added [bold]{record['rel_path']}[/bold] ({record['size']} bytes) -> Block ID: [cyan]{record['file_id']}[/cyan][/green]"
-    )
+        console.print(
+            f"[green]✔ Added [bold]{record['rel_path']}[/bold] ({record['size']} bytes) -> Block ID: [cyan]{record['file_id']}[/cyan][/green]"
+        )
+    finally:
+        mvk = None
+        gc.collect()
 
 
-@app.command()
-def list(
+@app.command(name="list")
+def list_vault(
     drive_path: str = typer.Argument(".", help="Path to USB drive or vault directory"),
 ):
     """List all encrypted files currently stored inside the vault."""
@@ -176,13 +186,18 @@ def list(
 
     password = typer.prompt("Enter master vault password", hide_input=True)
 
+    mvk = None
     try:
-        mvk = VaultManager.unlock_vault(abs_drive, password)
-    except InvalidPasswordError:
-        console.print("[bold red]✖ Access Denied: Incorrect password.[/bold red]")
-        raise typer.Exit(code=1)
+        try:
+            mvk = VaultManager.unlock_vault(abs_drive, password)
+        except InvalidPasswordError:
+            console.print("[bold red]✖ Access Denied: Incorrect password.[/bold red]")
+            raise typer.Exit(code=1)
 
-    files = VaultManager.list_files(abs_drive, mvk)
+        files = VaultManager.list_files(abs_drive, mvk)
+    finally:
+        mvk = None
+        gc.collect()
 
     if not files:
         console.print("[yellow]The vault is currently empty.[/yellow]")
@@ -219,19 +234,24 @@ def extract(
 
     password = typer.prompt("Enter master vault password", hide_input=True)
 
+    mvk = None
     try:
-        mvk = VaultManager.unlock_vault(abs_drive, password)
-    except InvalidPasswordError:
-        console.print("[bold red]✖ Access Denied: Incorrect password.[/bold red]")
-        raise typer.Exit(code=1)
-
-    with console.status(f"[bold green]Decrypting '{vault_file}' to '{dest_path}'..."):
         try:
-            VaultManager.extract_file(abs_drive, mvk, vault_file, dest_path)
-            console.print(f"[bold green]✔ Successfully decrypted '{vault_file}' -> '{dest_path}'[/bold green]")
-        except Exception as e:
-            console.print(f"[bold red]✖ Extraction failed: {e}[/bold red]")
+            mvk = VaultManager.unlock_vault(abs_drive, password)
+        except InvalidPasswordError:
+            console.print("[bold red]✖ Access Denied: Incorrect password.[/bold red]")
             raise typer.Exit(code=1)
+
+        with console.status(f"[bold green]Decrypting '{vault_file}' to '{dest_path}'..."):
+            try:
+                VaultManager.extract_file(abs_drive, mvk, vault_file, dest_path)
+                console.print(f"[bold green]✔ Successfully decrypted '{vault_file}' -> '{dest_path}'[/bold green]")
+            except Exception as e:
+                console.print(f"[bold red]✖ Extraction failed: {e}[/bold red]")
+                raise typer.Exit(code=1)
+    finally:
+        mvk = None
+        gc.collect()
 
 
 @app.command(name="change-password")
@@ -298,7 +318,7 @@ def sync_cmd(
         console.print(f"[red]Error: No Crypton vault found at '{abs_drive}'.[/red]")
         raise typer.Exit(code=1)
 
-    from crypton.sync.gdrive import GDriveSync, GDriveAuth, GDriveSyncError
+    from crypton.sync.gdrive import GDriveSync, GDriveAuth, GDriveAuthError, GDriveSyncError
 
     console.print(Panel(
         "[bold cyan]Crypton Google Drive Sync[/bold cyan]\n"
@@ -341,6 +361,9 @@ def sync_cmd(
             console.print(f"  • Uploaded: [green]{stats['uploaded_chunks']}[/green] chunks")
             console.print(f"  • Removed from Cloud: [yellow]{stats['deleted_remote_chunks']}[/yellow] chunks")
             console.print(f"  • Total Local Chunks: [green]{stats['total_local_chunks']}[/green]")
+    except GDriveAuthError as e:
+        console.print(f"[bold red]✖ Google Drive auth error: {e}[/bold red]")
+        raise typer.Exit(code=1)
     except Exception as e:
         console.print(f"[bold red]✖ Sync failed: {e}[/bold red]")
         raise typer.Exit(code=1)

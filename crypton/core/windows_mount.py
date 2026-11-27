@@ -4,12 +4,12 @@ import time
 import uuid
 import shutil
 import hashlib
+import tempfile
 import threading
 import subprocess
 import concurrent.futures
 import io
 import mimetypes
-import socket
 import urllib.error
 import urllib.request
 from typing import Dict, Any, Optional, Tuple, List, Callable
@@ -438,9 +438,11 @@ class WindowsVaultFS:
                     dst_enc = os.path.join(VaultManager.get_data_dir(self.drive_path), enc_rel)
                     os.makedirs(os.path.dirname(dst_enc), exist_ok=True)
                     file_key = derive_file_key(self.mvk, file_id)
+                    sha256 = hashlib.sha256()
 
                     try:
-                        encrypt_file(full_p, dst_enc, file_key)
+                        with open(full_p, "rb", buffering=256 * 1024) as f_in, open(dst_enc, "wb", buffering=256 * 1024) as f_out:
+                            encrypt_stream(VaultManager._make_hashing_reader(f_in, sha256), f_out, file_key)
                     except Exception as e:
                         if os.path.isfile(dst_enc):
                             try:
@@ -450,15 +452,16 @@ class WindowsVaultFS:
                         print(f"[Crypton Encrypt Error] {rel_p}: {e}", file=sys.stderr)
                         return None
 
+                    sha_hex = sha256.hexdigest()
                     return rel_p, dst_enc, {
                         "file_id": file_id,
                         "enc_rel_path": enc_rel,
                         "rel_path": rel_p,
                         "size": sz,
                         "mtime": mt,
-                        "sha256": "",
+                        "sha256": sha_hex,
                         "encrypted_at": time.time(),
-                    }, (sz, mt, "")
+                    }, (sz, mt, sha_hex)
 
                 data_dir = VaultManager.get_data_dir(self.drive_path)
                 max_enc_workers = min(4, max(1, (os.cpu_count() or 2)))
@@ -521,15 +524,13 @@ class WindowsVaultFS:
             self._unsubst(self.drive_letter)
             self.mountpoint = None
 
-        # Clean staging directory in background thread for instant UI response
+        # Synchronously wipe staging directory so plaintext never survives process exit
         staging_dir = self.staging_dir
         if os.path.isdir(staging_dir):
-            def _clean():
-                try:
-                    shutil.rmtree(staging_dir, ignore_errors=True)
-                except OSError:
-                    pass
-            threading.Thread(target=_clean, daemon=True).start()
+            try:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            except OSError:
+                pass
 
 
 class CryptonDAVCollection(DAVCollection):
@@ -550,6 +551,12 @@ class CryptonDAVCollection(DAVCollection):
                     if name:
                         children.add(name)
             for k in self.provider._staging_buffers.keys():
+                if not prefix or k.startswith(prefix):
+                    rem = k[len(prefix):]
+                    name = rem.split("/")[0]
+                    if name:
+                        children.add(name)
+            for k in self.provider._disk_spools.keys():
                 if not prefix or k.startswith(prefix):
                     rem = k[len(prefix):]
                     name = rem.split("/")[0]
@@ -606,20 +613,114 @@ class CryptonDAVCollection(DAVCollection):
         if self.provider.read_only:
             raise DAVError(HTTP_FORBIDDEN, "Vault is mounted in Read-Only Paranoia Mode")
         dest_rel = dest_path.strip("/").replace("\\", "/")
-        self.provider.create_dir(dest_rel)
+        if is_move:
+            self.provider.move_path(self.rel_path, dest_rel, is_collection=True)
+        else:
+            self.provider.copy_dir(self.rel_path, dest_rel)
 
 
-class _CaptureBytesIO(io.BytesIO):
-    """Memory buffer that preserves payload even after WsgiDAV calls close()."""
+class _CaptureSpoolStream(io.RawIOBase):
+    """Writable buffer storing <= ram_limit bytes in RAM and spilling larger payloads to disk."""
 
-    def __init__(self):
+    def __init__(self, ram_limit: int, temp_dir: str):
         super().__init__()
-        self.captured_bytes = b""
+        self.ram_limit = max(0, int(ram_limit))
+        self.temp_dir = temp_dir
+        self._ram_buf: Optional[io.BytesIO] = io.BytesIO()
+        self._disk_path: Optional[str] = None
+        self._disk_fh = None
+        self._size: int = 0
+        self.captured_bytes: Optional[bytes] = b""
+        self.spooled_path: Optional[str] = None
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, b):
+        data = bytes(b)
+        n = len(data)
+        if not n:
+            return 0
+        if self._ram_buf is not None:
+            if self.ram_limit == 0 or (self._size + n) > self.ram_limit:
+                os.makedirs(self.temp_dir, exist_ok=True)
+                fd, tmp_p = tempfile.mkstemp(prefix="crypton_dav_", dir=self.temp_dir)
+                self._disk_fh = os.fdopen(fd, "wb")
+                prev = self._ram_buf.getvalue()
+                if prev:
+                    self._disk_fh.write(prev)
+                self._ram_buf.close()
+                self._ram_buf = None
+                self._disk_path = tmp_p
+            else:
+                self._ram_buf.write(data)
+                self._size += n
+                return n
+        if self._disk_fh is not None:
+            self._disk_fh.write(data)
+            self._size += n
+        return n
+
+    def abort(self):
+        """Close and discard any temp disk spool on aborted WebDAV writes."""
+        try:
+            if self._ram_buf is not None:
+                self._ram_buf.close()
+                self._ram_buf = None
+            if self._disk_fh is not None:
+                self._disk_fh.close()
+                self._disk_fh = None
+        finally:
+            if self._disk_path and os.path.isfile(self._disk_path):
+                try:
+                    os.remove(self._disk_path)
+                except OSError:
+                    pass
+            self._disk_path = None
+            self.spooled_path = None
+            self.captured_bytes = None
 
     def close(self):
         if not self.closed:
-            self.captured_bytes = self.getvalue()
+            if self._ram_buf is not None:
+                self.captured_bytes = self._ram_buf.getvalue()
+                self._ram_buf.close()
+                self._ram_buf = None
+                self.spooled_path = None
+            elif self._disk_fh is not None:
+                self._disk_fh.close()
+                self._disk_fh = None
+                self.captured_bytes = None
+                self.spooled_path = self._disk_path
         super().close()
+
+
+class _LocalSecurityMiddleware:
+    """Block browser CSRF / DNS rebinding attempts while allowing native WebClient loopback access."""
+
+    def __init__(self, app, port_getter: Callable[[], Optional[int]]):
+        self.app = app
+        self.port_getter = port_getter
+
+    def __call__(self, environ, start_response):
+        # Windows Microsoft-WebDAV-MiniRedir never sends browser Origin/Sec-Fetch headers
+        if any(
+            environ.get(h)
+            for h in ("HTTP_ORIGIN", "HTTP_REFERER", "HTTP_SEC_FETCH_SITE", "HTTP_SEC_FETCH_MODE", "HTTP_SEC_FETCH_DEST")
+        ):
+            start_response("403 Forbidden", [("Content-Type", "text/plain"), ("Content-Length", "9")])
+            return [b"Forbidden"]
+
+        host = (environ.get("HTTP_HOST") or "").strip().lower()
+        port = self.port_getter()
+        allowed_hosts = {"127.0.0.1", "localhost"}
+        if port:
+            allowed_hosts.update({f"127.0.0.1:{port}", f"localhost:{port}"})
+        if host and host not in allowed_hosts:
+            start_response("403 Forbidden", [("Content-Type", "text/plain"), ("Content-Length", "9")])
+            return [b"Forbidden"]
+
+        return self.app(environ, start_response)
 
 
 class CryptonDAVFile(DAVNonCollection):
@@ -628,12 +729,14 @@ class CryptonDAVFile(DAVNonCollection):
     def __init__(self, path: str, environ: dict, rel_path: str):
         super().__init__(path, environ)
         self.rel_path = rel_path
-        self._write_buf: Optional[_CaptureBytesIO] = None
+        self._write_buf: Optional[_CaptureSpoolStream] = None
 
     def get_content_length(self) -> int:
         with self.provider._lock:
             if self.rel_path in self.provider._staging_buffers:
                 return len(self.provider._staging_buffers[self.rel_path])
+            if self.rel_path in self.provider._disk_spools:
+                return self.provider._disk_spools[self.rel_path][1]
             if self.rel_path in self.provider.manifest:
                 return self.provider.manifest[self.rel_path].get("size", 0)
         return 0
@@ -675,6 +778,13 @@ class CryptonDAVFile(DAVNonCollection):
                 payload = self.provider._staging_buffers[self.rel_path]
                 notify_args = (self.rel_path, len(payload), "read", self.environ)
                 reader = io.BytesIO(payload)
+            elif self.rel_path in self.provider._disk_spools:
+                spool_path, sz = self.provider._disk_spools[self.rel_path]
+                notify_args = (self.rel_path, sz, "read", self.environ)
+                if os.path.isfile(spool_path):
+                    reader = open(spool_path, "rb", buffering=256 * 1024)
+                else:
+                    reader = io.BytesIO(b"")
             elif self.rel_path not in self.provider.manifest:
                 reader = io.BytesIO(b"")
             else:
@@ -702,22 +812,51 @@ class CryptonDAVFile(DAVNonCollection):
     def begin_write(self, *, content_type=None):
         if self.provider.read_only:
             raise DAVError(HTTP_FORBIDDEN, "Vault is mounted in Read-Only Paranoia Mode")
-        self._write_buf = _CaptureBytesIO()
+        temp_dir = os.path.join(VaultManager.get_crypton_dir(self.provider.drive_path), "tmp")
+        self._write_buf = _CaptureSpoolStream(self.provider.ram_limit, temp_dir)
         return self._write_buf
 
     def end_write(self, *, with_errors=False):
         if self.provider.read_only:
             return
         if with_errors or self._write_buf is None:
+            if self._write_buf is not None:
+                self._write_buf.abort()
             self._write_buf = None
             return
 
-        payload = self._write_buf.captured_bytes
+        buf = self._write_buf
         self._write_buf = None
-        with self.provider._lock:
-            self.provider._staging_buffers[self.rel_path] = payload
-            self.provider._staged_mtimes[self.rel_path] = time.time()
-        self.provider.queue_async_encrypt(self.rel_path, payload)
+        if not buf.closed:
+            buf.close()
+        payload = buf.captured_bytes
+        spool_path = buf.spooled_path
+        f_size = buf._size
+
+        if spool_path:
+            with self.provider._lock:
+                self.provider._staging_buffers.pop(self.rel_path, None)
+                old_spool = self.provider._disk_spools.pop(self.rel_path, None)
+                if old_spool and old_spool[0] != spool_path and os.path.isfile(old_spool[0]):
+                    try:
+                        os.remove(old_spool[0])
+                    except OSError:
+                        pass
+                self.provider._disk_spools[self.rel_path] = (spool_path, f_size)
+                self.provider._staged_mtimes[self.rel_path] = time.time()
+            self.provider.queue_async_encrypt_spool(self.rel_path, spool_path, f_size)
+        else:
+            payload = payload or b""
+            with self.provider._lock:
+                old_spool = self.provider._disk_spools.pop(self.rel_path, None)
+                if old_spool and os.path.isfile(old_spool[0]):
+                    try:
+                        os.remove(old_spool[0])
+                    except OSError:
+                        pass
+                self.provider._staging_buffers[self.rel_path] = payload
+                self.provider._staged_mtimes[self.rel_path] = time.time()
+            self.provider.queue_async_encrypt(self.rel_path, payload)
 
     def delete(self):
         if self.provider.read_only:
@@ -738,7 +877,10 @@ class CryptonDAVFile(DAVNonCollection):
         if self.provider.read_only:
             raise DAVError(HTTP_FORBIDDEN, "Vault is mounted in Read-Only Paranoia Mode")
         dest_rel = dest_path.strip("/").replace("\\", "/")
-        self.provider.copy_file(self.rel_path, dest_rel)
+        if is_move:
+            self.provider.move_path(self.rel_path, dest_rel, is_collection=False)
+        else:
+            self.provider.copy_file(self.rel_path, dest_rel)
 
 
 class CryptonDAVProvider(DAVProvider):
@@ -765,8 +907,11 @@ class CryptonDAVProvider(DAVProvider):
         )
         self.on_limit_exceeded = on_limit_exceeded
         self._limit_alert_times: Dict[str, float] = {}
+        ram_limit_mb = VaultManager.get_settings(self.drive_path).get("ram_limit_mb", 32)
+        self.ram_limit = int(ram_limit_mb) * 1024 * 1024
         self.manifest = VaultManager._load_manifest(self.drive_path, self.mvk)
         self._staging_buffers: Dict[str, bytes] = {}
+        self._disk_spools: Dict[str, Tuple[str, int]] = {}
         self._staged_mtimes: Dict[str, float] = {}
         self._write_generations: Dict[str, int] = {}
         self.virtual_dirs: set = set()
@@ -776,6 +921,14 @@ class CryptonDAVProvider(DAVProvider):
         self._pending_futures = set()
 
         self._refresh_virtual_dirs()
+
+    def update_ram_limit(self, limit_mb: int):
+        with self._lock:
+            self.ram_limit = int(limit_mb) * 1024 * 1024
+
+    def _discard_pending_future(self, fut) -> None:
+        with self._lock:
+            self._pending_futures.discard(fut)
 
     def _refresh_virtual_dirs(self) -> None:
         self.virtual_dirs = set()
@@ -830,12 +983,16 @@ class CryptonDAVProvider(DAVProvider):
         with self._lock:
             if clean == "":
                 return CryptonDAVCollection("/", environ, rel_path="")
-            if clean in self._staging_buffers or clean in self.manifest:
+            if clean in self._staging_buffers or clean in self._disk_spools or clean in self.manifest:
                 return CryptonDAVFile(path, environ, rel_path=clean)
             if clean in self.virtual_dirs:
                 return CryptonDAVCollection(path, environ, rel_path=clean)
             prefix = clean + "/"
-            if any(k.startswith(prefix) for k in self.manifest.keys()) or any(k.startswith(prefix) for k in self._staging_buffers.keys()):
+            if (
+                any(k.startswith(prefix) for k in self.manifest.keys())
+                or any(k.startswith(prefix) for k in self._staging_buffers.keys())
+                or any(k.startswith(prefix) for k in self._disk_spools.keys())
+            ):
                 return CryptonDAVCollection(path, environ, rel_path=clean)
         return None
 
@@ -863,19 +1020,38 @@ class CryptonDAVProvider(DAVProvider):
             self._change_seq += 1
 
     def queue_async_encrypt(self, rel_path: str, data: bytes):
+        self._submit_async_encrypt(rel_path, data=data, spool_path=None, size_bytes=len(data))
+
+    def queue_async_encrypt_spool(self, rel_path: str, spool_path: str, size_bytes: int):
+        self._submit_async_encrypt(rel_path, data=None, spool_path=spool_path, size_bytes=size_bytes)
+
+    def _submit_async_encrypt(
+        self,
+        rel_path: str,
+        data: Optional[bytes],
+        spool_path: Optional[str],
+        size_bytes: int,
+    ) -> None:
         if self.read_only:
             return
-        num_chunks = max(1, (len(data) + CHUNK_SIZE - 1) // CHUNK_SIZE)
+        num_chunks = max(1, (size_bytes + CHUNK_SIZE - 1) // CHUNK_SIZE)
         self.tracker.add_work(num_chunks)
         with self._lock:
             gen = self._write_generations.get(rel_path, 0) + 1
             self._write_generations[rel_path] = gen
             self._change_seq += 1
-            fut = self._executor.submit(self._async_encrypt_task, rel_path, data, gen)
+            fut = self._executor.submit(self._async_encrypt_task, rel_path, data, spool_path, size_bytes, gen)
             self._pending_futures.add(fut)
-            fut.add_done_callback(lambda f: self._pending_futures.discard(f))
+            fut.add_done_callback(self._discard_pending_future)
 
-    def _async_encrypt_task(self, rel_path: str, data: bytes, gen: int):
+    def _async_encrypt_task(
+        self,
+        rel_path: str,
+        data: Optional[bytes],
+        spool_path: Optional[str],
+        size_bytes: int,
+        gen: int,
+    ):
         dst_enc = ""
         try:
             file_id = uuid.uuid4().hex
@@ -884,14 +1060,25 @@ class CryptonDAVProvider(DAVProvider):
             os.makedirs(os.path.dirname(dst_enc), exist_ok=True)
             file_key = derive_file_key(self.mvk, file_id)
 
-            sha256 = hashlib.sha256(data).hexdigest()
-            with open(dst_enc, "wb") as f_out:
-                encrypt_stream(
-                    io.BytesIO(data),
-                    f_out,
-                    file_key,
-                    chunk_callback=lambda idx, sz: self.tracker.chunk_done(),
-                )
+            sha256 = hashlib.sha256()
+            if data is not None:
+                with open(dst_enc, "wb", buffering=256 * 1024) as f_out:
+                    encrypt_stream(
+                        VaultManager._make_hashing_reader(io.BytesIO(data), sha256),
+                        f_out,
+                        file_key,
+                        chunk_callback=lambda idx, sz: self.tracker.chunk_done(),
+                    )
+            elif spool_path and os.path.isfile(spool_path):
+                with open(spool_path, "rb", buffering=256 * 1024) as f_in, open(dst_enc, "wb", buffering=256 * 1024) as f_out:
+                    encrypt_stream(
+                        VaultManager._make_hashing_reader(f_in, sha256),
+                        f_out,
+                        file_key,
+                        chunk_callback=lambda idx, sz: self.tracker.chunk_done(),
+                    )
+            else:
+                return
 
             with VaultManager._get_vault_lock(self.drive_path), self._lock:
                 if self._write_generations.get(rel_path) != gen:
@@ -915,15 +1102,18 @@ class CryptonDAVProvider(DAVProvider):
                     "file_id": file_id,
                     "enc_rel_path": enc_rel,
                     "rel_path": rel_path,
-                    "size": len(data),
+                    "size": size_bytes,
                     "mtime": now_ts,
-                    "sha256": sha256,
+                    "sha256": sha256.hexdigest(),
                     "encrypted_at": now_ts,
                 }
                 VaultManager._save_manifest(self.drive_path, self.mvk, disk_manifest)
                 self.manifest = disk_manifest
                 self._refresh_virtual_dirs()
                 self._staging_buffers.pop(rel_path, None)
+                cur_spool = self._disk_spools.get(rel_path)
+                if spool_path and cur_spool and cur_spool[0] == spool_path:
+                    self._disk_spools.pop(rel_path, None)
                 self._staged_mtimes.pop(rel_path, None)
                 self._change_seq += 1
         except Exception as e:
@@ -934,6 +1124,15 @@ class CryptonDAVProvider(DAVProvider):
                     pass
             print(f"[Crypton WebDAV Encrypt Error] {rel_path}: {e}", file=sys.stderr)
         finally:
+            if spool_path and os.path.isfile(spool_path):
+                with self._lock:
+                    cur = self._disk_spools.get(rel_path)
+                    still_referenced = cur is not None and cur[0] == spool_path
+                if not still_referenced:
+                    try:
+                        os.remove(spool_path)
+                    except OSError:
+                        pass
             self.tracker.file_done()
 
     def move_path(self, src_rel: str, dest_rel: str, is_collection: bool = False) -> None:
@@ -952,12 +1151,31 @@ class CryptonDAVProvider(DAVProvider):
             if is_collection and moved == 0 and src_clean in self.virtual_dirs:
                 VaultManager.create_folder(self.drive_path, self.mvk, dest_clean)
             src_prefix = src_clean + "/"
-            for d_map in (self._staging_buffers, self._staged_mtimes):
+            for d_map in (self._staging_buffers, self._disk_spools, self._staged_mtimes):
                 for k in list(d_map.keys()):
                     if k == src_clean:
                         d_map[dest_clean] = d_map.pop(k)
                     elif k.startswith(src_prefix):
                         d_map[f"{dest_clean}/{k[len(src_prefix):]}"] = d_map.pop(k)
+            self.manifest = VaultManager._load_manifest(self.drive_path, self.mvk)
+            self._refresh_virtual_dirs()
+            self._change_seq += 1
+
+    def copy_dir(self, src_rel: str, dest_rel: str) -> None:
+        if self.read_only:
+            raise DAVError(HTTP_FORBIDDEN, "Vault is mounted in Read-Only Paranoia Mode")
+        src_clean = src_rel.strip("/").replace("\\", "/")
+        dest_clean = dest_rel.strip("/").replace("\\", "/")
+        if not src_clean or not dest_clean or src_clean == dest_clean:
+            return
+        self._wait_pending_writes()
+        with VaultManager._get_vault_lock(self.drive_path), self._lock:
+            try:
+                VaultManager.copy_path(self.drive_path, self.mvk, src_clean, dest_clean)
+            except VaultError as e:
+                raise DAVError(HTTP_PRECONDITION_FAILED, str(e))
+            except FileNotFoundError as e:
+                raise DAVError(HTTP_NOT_FOUND, str(e))
             self.manifest = VaultManager._load_manifest(self.drive_path, self.mvk)
             self._refresh_virtual_dirs()
             self._change_seq += 1
@@ -1004,7 +1222,11 @@ class CryptonDAVProvider(DAVProvider):
 
         class _HashingReader(io.RawIOBase):
             def __init__(self, inner):
+                super().__init__()
                 self._inner = inner
+
+            def readable(self):
+                return True
 
             def read(self, n=-1):
                 chunk = self._inner.read(n)
@@ -1013,7 +1235,10 @@ class CryptonDAVProvider(DAVProvider):
                 return chunk
 
             def close(self):
-                self._inner.close()
+                try:
+                    self._inner.close()
+                finally:
+                    super().close()
 
         reader = _HashingReader(VaultStreamReader(src_enc, src_key, f_size))
         try:
@@ -1055,6 +1280,12 @@ class CryptonDAVProvider(DAVProvider):
         with VaultManager._get_vault_lock(self.drive_path), self._lock:
             self._write_generations[clean] = self._write_generations.get(clean, 0) + 1
             self._staging_buffers.pop(clean, None)
+            old_spool = self._disk_spools.pop(clean, None)
+            if old_spool and os.path.isfile(old_spool[0]):
+                try:
+                    os.remove(old_spool[0])
+                except OSError:
+                    pass
             self._staged_mtimes.pop(clean, None)
             VaultManager.delete_path(self.drive_path, self.mvk, clean)
             self.manifest = VaultManager._load_manifest(self.drive_path, self.mvk)
@@ -1073,6 +1304,15 @@ class CryptonDAVProvider(DAVProvider):
                     self._write_generations[k] = self._write_generations.get(k, 0) + 1
                     self._staging_buffers.pop(k, None)
                     self._staged_mtimes.pop(k, None)
+            for k in list(self._disk_spools.keys()):
+                if k == clean or k.startswith(prefix):
+                    self._write_generations[k] = self._write_generations.get(k, 0) + 1
+                    old_spool = self._disk_spools.pop(k, None)
+                    if old_spool and os.path.isfile(old_spool[0]):
+                        try:
+                            os.remove(old_spool[0])
+                        except OSError:
+                            pass
             for k in list(self._staged_mtimes.keys()):
                 if k == clean or k.startswith(prefix):
                     self._staged_mtimes.pop(k, None)
@@ -1086,6 +1326,14 @@ class CryptonDAVProvider(DAVProvider):
 
     def shutdown(self):
         self._executor.shutdown(wait=True)
+        with self._lock:
+            for _rel, (spool_p, _sz) in list(self._disk_spools.items()):
+                if spool_p and os.path.isfile(spool_p):
+                    try:
+                        os.remove(spool_p)
+                    except OSError:
+                        pass
+            self._disk_spools.clear()
         if not self.read_only:
             with VaultManager._get_vault_lock(self.drive_path), self._lock:
                 manifest_path = VaultManager.get_manifest_path(self.drive_path)
@@ -1121,14 +1369,12 @@ class WindowsWebDAVServer:
         self.provider: Optional[CryptonDAVProvider] = None
         self._server_thread: Optional[threading.Thread] = None
 
-    def start(self):
-        # 1. Ephemeral port allocation (zero collisions)
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.bind(("127.0.0.1", 0))
-        self.port = sock.getsockname()[1]
-        sock.close()
+    def update_ram_limit(self, limit_mb: int):
+        if self.provider:
+            self.provider.update_ram_limit(limit_mb)
 
-        # 2. Launch WsgiDAVApp on Cheroot server
+    def start(self):
+        # 1. Launch WsgiDAVApp behind localhost security middleware on atomic ephemeral port 0
         self.provider = CryptonDAVProvider(
             self.drive_path,
             self.mvk,
@@ -1137,21 +1383,33 @@ class WindowsWebDAVServer:
         )
         config = {
             "host": "127.0.0.1",
-            "port": self.port,
+            "port": 0,
             "provider_mapping": {"/": self.provider},
             "simple_dc": {"user_mapping": {"*": True}},
             "verbose": 0,
             "logging": {"enable": False},
         }
-        app = WsgiDAVApp(config)
-        self.server = wsgi.Server(bind_addr=("127.0.0.1", self.port), wsgi_app=app)
+        app = _LocalSecurityMiddleware(WsgiDAVApp(config), lambda: self.port)
+        self.server = wsgi.Server(bind_addr=("127.0.0.1", 0), wsgi_app=app)
         self._server_thread = threading.Thread(target=self.server.start, daemon=True)
         self._server_thread.start()
 
-        # Wait up to 2 seconds for server to be responsive
+        # Wait up to 2 seconds for server socket to bind and respond
         ready = False
-        for _ in range(20):
-            time.sleep(0.1)
+        for _ in range(25):
+            time.sleep(0.08)
+            bound_port = None
+            if self.server and getattr(self.server, "bind_addr", None):
+                bound_port = self.server.bind_addr[1]
+            if (not bound_port) and self.server and getattr(self.server, "socket", None):
+                try:
+                    bound_port = self.server.socket.getsockname()[1]
+                except OSError:
+                    bound_port = None
+            if bound_port:
+                self.port = int(bound_port)
+            else:
+                continue
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/", timeout=0.5):
                     ready = True
@@ -1164,9 +1422,9 @@ class WindowsWebDAVServer:
 
         if not ready:
             self.stop()
-            raise RuntimeError(f"Localhost WebDAV server failed to bind on 127.0.0.1:{self.port}")
+            raise RuntimeError("Localhost WebDAV server failed to bind on 127.0.0.1")
 
-        # 3. Mount on Windows Explorer via net use if on Windows
+        # 2. Mount on Windows Explorer via net use if on Windows
         if sys.platform == "win32":
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             subprocess.run(["net", "use", self.drive_letter, "/delete", "/y"], capture_output=True, creationflags=flags)
@@ -1204,23 +1462,27 @@ class WindowsVaultMountService:
     """Windows mount service providing transparent high-speed virtual drive mounting or folder mounting."""
 
     _active_service: Optional[Any] = None
+    _service_lock = threading.RLock()
     _limit_callback: Optional[Callable[[str, int, str], None]] = None
 
     @classmethod
     def set_limit_callback(cls, callback: Optional[Callable[[str, int, str], None]]):
         """Register callback invoked when a WebDAV transfer exceeds Windows WebClient size limit."""
-        cls._limit_callback = callback
-        if isinstance(cls._active_service, WindowsWebDAVServer) and cls._active_service.provider:
-            cls._active_service.provider.on_limit_exceeded = callback
+        with cls._service_lock:
+            cls._limit_callback = callback
+            if isinstance(cls._active_service, WindowsWebDAVServer) and cls._active_service.provider:
+                cls._active_service.provider.on_limit_exceeded = callback
 
     @classmethod
     def is_webdav_active(cls) -> bool:
-        return isinstance(cls._active_service, WindowsWebDAVServer)
+        with cls._service_lock:
+            return isinstance(cls._active_service, WindowsWebDAVServer)
 
     @classmethod
     def reload_manifest(cls):
         """Sync active mount provider manifest after external GUI operations."""
-        srv = cls._active_service
+        with cls._service_lock:
+            srv = cls._active_service
         if isinstance(srv, WindowsWebDAVServer) and srv.provider:
             srv.provider.reload_manifest()
         elif srv and hasattr(srv, "reload_manifest"):
@@ -1229,7 +1491,8 @@ class WindowsVaultMountService:
     @classmethod
     def get_change_token(cls):
         """Return a lightweight in-memory change token for active Windows mounts."""
-        srv = cls._active_service
+        with cls._service_lock:
+            srv = cls._active_service
         if isinstance(srv, WindowsWebDAVServer) and srv.provider:
             return (id(srv.provider), srv.provider._change_seq)
         if isinstance(srv, WindowsVaultFS):
@@ -1239,7 +1502,8 @@ class WindowsVaultMountService:
     @classmethod
     def get_manifest_snapshot(cls) -> Optional[tuple]:
         """Return (manifest_dict, dirs_set) from active provider if mounted."""
-        srv = cls._active_service
+        with cls._service_lock:
+            srv = cls._active_service
         if isinstance(srv, WindowsWebDAVServer) and srv.provider:
             with VaultManager._get_vault_lock(srv.provider.drive_path), srv.provider._lock:
                 snap_manifest = dict(srv.provider.manifest)
@@ -1254,6 +1518,16 @@ class WindowsVaultMountService:
                     parts = clean.split("/")
                     for i in range(1, len(parts)):
                         dirs.add("/".join(parts[:i]))
+                for rel_p, (_sp, sz) in srv.provider._disk_spools.items():
+                    clean = rel_p.strip("/").replace("\\", "/")
+                    snap_manifest[clean] = {
+                        "rel_path": clean,
+                        "size": sz,
+                        "mtime": srv.provider._staged_mtimes.get(clean, time.time()),
+                    }
+                    parts = clean.split("/")
+                    for i in range(1, len(parts)):
+                        dirs.add("/".join(parts[:i]))
                 return snap_manifest, dirs
         elif isinstance(srv, WindowsVaultFS):
             with VaultManager._get_vault_lock(srv.drive_path), srv._lock:
@@ -1263,13 +1537,17 @@ class WindowsVaultMountService:
 
     @classmethod
     def update_ram_limit(cls, limit_mb: int):
-        if cls._active_service and hasattr(cls._active_service, "update_ram_limit"):
-            cls._active_service.update_ram_limit(limit_mb)
+        with cls._service_lock:
+            srv = cls._active_service
+        if srv and hasattr(srv, "update_ram_limit"):
+            srv.update_ram_limit(limit_mb)
 
     @classmethod
     def get_flush_status(cls) -> dict:
-        if cls._active_service and hasattr(cls._active_service, "get_flush_status"):
-            return cls._active_service.get_flush_status()
+        with cls._service_lock:
+            srv = cls._active_service
+        if srv and hasattr(srv, "get_flush_status"):
+            return srv.get_flush_status()
         return {"is_flushing": False, "progress_pct": 100.0, "pending_chunks": 0}
 
     @staticmethod
@@ -1296,7 +1574,8 @@ class WindowsVaultMountService:
                 on_limit_exceeded=cls._limit_callback,
             )
             dav_srv.start()
-            cls._active_service = dav_srv
+            with cls._service_lock:
+                cls._active_service = dav_srv
             t = threading.Thread(target=lambda: None, daemon=True)
             t.start()
             return dav_srv.mountpoint, t
@@ -1313,7 +1592,8 @@ class WindowsVaultMountService:
             mountpoint = cls.get_default_mountpoint(drive_path)
 
         fs = WindowsVaultFS(drive_path, mvk, target_mountpoint=mountpoint, read_only=read_only)
-        cls._active_service = fs
+        with cls._service_lock:
+            cls._active_service = fs
         fs.start(mountpoint)
 
         t = threading.Thread(target=lambda: None, daemon=True)
@@ -1324,12 +1604,14 @@ class WindowsVaultMountService:
 
     @classmethod
     def unmount(cls, mountpoint: str) -> bool:
-        if cls._active_service:
+        with cls._service_lock:
+            srv = cls._active_service
+            cls._active_service = None
+        if srv:
             try:
-                cls._active_service.stop()
+                srv.stop()
             except Exception as e:
                 print(f"[Crypton Unmount Error] {e}", file=sys.stderr)
-            cls._active_service = None
 
         clean = mountpoint.rstrip("\\/ ")
         if clean and len(clean) in (1, 2) and (clean.endswith(":") or len(clean) == 1):

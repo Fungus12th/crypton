@@ -3,6 +3,8 @@ import sys
 import gc
 import json
 import io
+import time
+import random
 from typing import Optional, Dict, Any, Callable, Tuple
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -10,6 +12,7 @@ from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
 from googleapiclient.errors import HttpError
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from crypton.core.vault import VaultManager, VaultError
 
@@ -19,19 +22,28 @@ SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 # Root remote backup folder name in Google Drive
 REMOTE_ROOT_FOLDER_NAME = "Crypton_Vault_Backups"
 REMOTE_DATA_FOLDER_NAME = "data"
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
-# Default Desktop Client credentials configuration template
-# Users can provide their own credentials via client_secrets.json or environment variable
-DEFAULT_CLIENT_CONFIG = {
-    "installed": {
-        "client_id": os.environ.get("CRYPTON_GDRIVE_CLIENT_ID", "108394857291-placeholder.apps.googleusercontent.com"),
-        "client_secret": os.environ.get("CRYPTON_GDRIVE_CLIENT_SECRET", "GOCSPX-placeholder"),
-        "auth_uri": "https://accounts.google.com/o/oauth2/auth",
-        "token_uri": "https://oauth2.googleapis.com/token",
-        "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
-        "redirect_uris": ["http://localhost"],
+
+def _build_default_client_config() -> Dict[str, Any]:
+    """Read OAuth client env overrides lazily without mixing partial secrets."""
+    cid = os.environ.get("CRYPTON_GDRIVE_CLIENT_ID", "").strip()
+    csec = os.environ.get("CRYPTON_GDRIVE_CLIENT_SECRET", "").strip()
+    if cid and csec:
+        client_id, client_secret = cid, csec
+    else:
+        client_id = "108394857291-placeholder.apps.googleusercontent.com"
+        client_secret = "GOCSPX-placeholder"
+    return {
+        "installed": {
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+            "token_uri": "https://oauth2.googleapis.com/token",
+            "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
+            "redirect_uris": ["http://localhost"],
+        }
     }
-}
 
 
 class GDriveAuthError(VaultError):
@@ -56,6 +68,7 @@ class GDriveAuth:
         self.drive_path = drive_path
         self.client_config = client_config or self._load_client_config(drive_path)
         self._creds: Optional[Credentials] = None
+        self._auth_epoch: int = 0
 
     @classmethod
     def find_client_config_file(cls, drive_path: Optional[str] = None) -> Optional[str]:
@@ -114,7 +127,7 @@ class GDriveAuth:
             except Exception:
                 pass
 
-        return DEFAULT_CLIENT_CONFIG
+        return _build_default_client_config()
 
     def has_valid_client_config(self) -> bool:
         """Return True if real client credentials are loaded (not placeholder)."""
@@ -173,6 +186,7 @@ class GDriveAuth:
     def wipe_credentials(self) -> None:
         """Immediately purge credentials from RAM."""
         self._creds = None
+        self._auth_epoch += 1
         gc.collect()
 
 
@@ -186,13 +200,33 @@ class GDriveSync:
     def __init__(self, auth: Optional[GDriveAuth] = None):
         self.auth = auth or GDriveAuth()
         self._service = None
+        self._service_epoch: int = -1
         self._remote_folder_cache: Dict[str, str] = {}
 
     def get_service(self):
-        if not self._service:
-            creds = self.auth.get_credentials()
+        auth_epoch = getattr(self.auth, "_auth_epoch", 0)
+        creds = self.auth.get_credentials()
+        if not self._service or self._service_epoch != auth_epoch:
             self._service = build("drive", "v3", credentials=creds, cache_discovery=False)
+            self._service_epoch = auth_epoch
         return self._service
+
+    @staticmethod
+    def _execute_with_retry(op: Callable[[], Any], max_attempts: int = 4) -> Any:
+        """Retry transient Drive API rate-limit (429) or 5xx/network errors with exponential backoff."""
+        delay = 0.6
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return op()
+            except HttpError as e:
+                status = getattr(getattr(e, "resp", None), "status", None)
+                if status not in RETRYABLE_STATUS_CODES or attempt == max_attempts:
+                    raise
+            except (OSError, TimeoutError):
+                if attempt == max_attempts:
+                    raise
+            time.sleep(delay + random.uniform(0.0, 0.25))
+            delay *= 2
 
     def get_or_create_remote_folders(self) -> Tuple[str, str]:
         """Locate or create 'Crypton_Vault_Backups' and subfolder 'data' in Google Drive."""
@@ -435,6 +469,73 @@ class GDriveSync:
             "data_folder_id": data_id,
         }
 
+    def get_manifest_diff_summary(self, drive_path: str, mvk: bytes) -> Dict[str, Any]:
+        """Decrypt local and cloud manifests purely in RAM to compute human-readable file deltas."""
+        local_manifest = VaultManager._load_manifest(drive_path, mvk) if VaultManager.is_vault(drive_path) else {}
+        local_bytes = sum(int(rec.get("size", 0)) for rec in local_manifest.values())
+
+        service = self.get_service()
+        root_id, _ = self.get_or_create_remote_folders()
+        m_name = os.path.basename(VaultManager.get_manifest_path(""))
+        q = f"name = '{m_name}' and '{root_id}' in parents and trashed = false"
+        res = service.files().list(q=q, spaces="drive", fields="files(id)").execute()
+        files = res.get("files", [])
+        if not files:
+            return {
+                "cloud_exists": False,
+                "key_mismatch": False,
+                "local_files": len(local_manifest),
+                "local_bytes": local_bytes,
+                "cloud_files": 0,
+                "cloud_bytes": 0,
+                "local_only": sorted(local_manifest.keys()),
+                "cloud_only": [],
+                "modified": [],
+            }
+
+        buf = io.BytesIO()
+        request = service.files().get_media(fileId=files[0]["id"])
+        downloader = MediaIoBaseDownload(buf, request)
+        done = False
+        while not done:
+            _, done = downloader.next_chunk()
+        raw = buf.getvalue()
+        try:
+            aesgcm = AESGCM(VaultManager._manifest_key(mvk))
+            plaintext = aesgcm.decrypt(raw[:12], raw[12:], None)
+            cloud_manifest = json.loads(plaintext.decode("utf-8"))
+        except Exception:
+            return {
+                "cloud_exists": True,
+                "key_mismatch": True,
+                "local_files": len(local_manifest),
+                "local_bytes": local_bytes,
+                "cloud_files": 0,
+                "cloud_bytes": 0,
+                "local_only": [],
+                "cloud_only": [],
+                "modified": [],
+            }
+
+        local_keys = set(local_manifest.keys())
+        cloud_keys = set(cloud_manifest.keys())
+        modified = sorted(
+            k for k in (local_keys & cloud_keys)
+            if local_manifest[k].get("file_id") != cloud_manifest[k].get("file_id")
+            or local_manifest[k].get("sha256") != cloud_manifest[k].get("sha256")
+        )
+        return {
+            "cloud_exists": True,
+            "key_mismatch": False,
+            "local_files": len(local_manifest),
+            "local_bytes": local_bytes,
+            "cloud_files": len(cloud_manifest),
+            "cloud_bytes": sum(int(rec.get("size", 0)) for rec in cloud_manifest.values()),
+            "local_only": sorted(local_keys - cloud_keys),
+            "cloud_only": sorted(cloud_keys - local_keys),
+            "modified": modified,
+        }
+
     def clean_empty_remote_folders(self, data_folder_id: str) -> None:
         """Recursively remove any subfolders under data_folder_id that contain 0 files."""
         service = self.get_service()
@@ -447,8 +548,9 @@ class GDriveSync:
             c_res = service.files().list(q=child_q, spaces="drive", fields="files(id)", pageSize=1).execute()
             if not c_res.get("files", []):
                 try:
-                    service.files().delete(fileId=f_id).execute()
-                    self._remote_folder_cache.pop(f"{data_folder_id}/{folder['name']}", None)
+                    self._execute_with_retry(lambda fid=f_id: service.files().delete(fileId=fid).execute())
+                    for ck in [k for k, v in self._remote_folder_cache.items() if v == f_id]:
+                        self._remote_folder_cache.pop(ck, None)
                 except Exception:
                     pass
 
@@ -459,9 +561,8 @@ class GDriveSync:
     ) -> Dict[str, Any]:
         """Sync with Local Data: Pendrive is Source of Truth.
         
-        - Uploads new/modified local chunks to Google Drive.
-        - Updates remote header and manifest to match local.
-        - Deletes any remote chunks/folders that were deleted locally.
+        Uploads new/modified local chunks first before updating remote header/manifest
+        so a mid-sync failure never leaves remote metadata referencing missing chunks.
         """
         if not VaultManager.is_vault(drive_path):
             raise GDriveSyncError(f"No Crypton vault found at '{drive_path}'")
@@ -476,22 +577,9 @@ class GDriveSync:
         root_id, data_id = self.get_or_create_remote_folders()
         self.clean_erroneous_flat_chunks(data_id)
 
-        # 1. Upload Header, Manifest, and optional Dirs list (Local is Master)
+        # 1. Calculate Delta
         if progress_callback:
-            progress_callback("Syncing encrypted vault header...", 5, 100)
-        self.upload_or_update_file(header_path, os.path.basename(header_path), root_id)
-
-        if progress_callback:
-            progress_callback("Syncing encrypted manifest...", 10, 100)
-        self.upload_or_update_file(manifest_path, os.path.basename(manifest_path), root_id)
-
-        dirs_path = VaultManager.get_dirs_path(drive_path)
-        if os.path.isfile(dirs_path):
-            self.upload_or_update_file(dirs_path, os.path.basename(dirs_path), root_id)
-
-        # 2. Calculate Delta
-        if progress_callback:
-            progress_callback("Calculating differences between USB and Cloud...", 15, 100)
+            progress_callback("Calculating differences between USB and Cloud...", 8, 100)
 
         remote_chunks = self.list_remote_chunks(data_id)
         local_chunks = self.get_all_local_chunks(local_data_dir)
@@ -500,15 +588,15 @@ class GDriveSync:
         to_upload = [c for c in local_chunks if c not in remote_chunks]
         to_delete_remote = [c for c in remote_chunks if c not in local_chunk_set]
 
-        total_ops = len(to_upload) + len(to_delete_remote)
+        total_ops = max(1, len(to_upload) + len(to_delete_remote))
         op_count = 0
         service = self.get_service()
 
-        # 3. Upload Missing Local Chunks into Google Drive subfolders
+        # 2. Upload Missing Local Chunks FIRST (before updating remote manifest/header)
         uploaded_count = 0
         for c in to_upload:
             op_count += 1
-            pct = 20 + int((op_count / max(1, total_ops)) * 60)
+            pct = min(80, 12 + int((op_count / total_ops) * 68))
             if progress_callback:
                 progress_callback(
                     f"⬆️ Uploading chunk {uploaded_count + 1}/{len(to_upload)}: {os.path.basename(c)}...",
@@ -524,23 +612,43 @@ class GDriveSync:
             target_parent_id = self.get_or_create_remote_path(data_id, dir_part)
             file_size = os.path.getsize(chunk_path)
             resumable = file_size > 5 * 1024 * 1024
-            media = MediaFileUpload(chunk_path, mimetype="application/octet-stream", resumable=resumable)
+
+            def _upload_one():
+                media = MediaFileUpload(chunk_path, mimetype="application/octet-stream", resumable=resumable)
+                try:
+                    meta = {"name": file_name, "parents": [target_parent_id]}
+                    return service.files().create(body=meta, media_body=media, fields="id").execute()
+                finally:
+                    if hasattr(media, "_fd") and media._fd:
+                        try:
+                            media._fd.close()
+                        except Exception:
+                            pass
+
             try:
-                meta = {"name": file_name, "parents": [target_parent_id]}
-                service.files().create(body=meta, media_body=media, fields="id").execute()
+                self._execute_with_retry(_upload_one)
                 uploaded_count += 1
-            finally:
-                if hasattr(media, "_fd") and media._fd:
-                    try:
-                        media._fd.close()
-                    except Exception:
-                        pass
+            except Exception as e:
+                raise GDriveSyncError(f"Failed uploading chunk '{c}': {e}") from e
+
+        # 3. Commit Header, Manifest, and Dirs index once all referenced chunks exist remotely
+        if progress_callback:
+            progress_callback("Syncing encrypted vault header...", 82, 100)
+        self._execute_with_retry(lambda: self.upload_or_update_file(header_path, os.path.basename(header_path), root_id))
+
+        if progress_callback:
+            progress_callback("Syncing encrypted manifest...", 86, 100)
+        self._execute_with_retry(lambda: self.upload_or_update_file(manifest_path, os.path.basename(manifest_path), root_id))
+
+        dirs_path = VaultManager.get_dirs_path(drive_path)
+        if os.path.isfile(dirs_path):
+            self._execute_with_retry(lambda: self.upload_or_update_file(dirs_path, os.path.basename(dirs_path), root_id))
 
         # 4. Delete Obsolete Remote Chunks (Cut down Google Drive to match pendrive)
         deleted_count = 0
         for c in to_delete_remote:
             op_count += 1
-            pct = 20 + int((op_count / max(1, total_ops)) * 75)
+            pct = min(98, 86 + int(((deleted_count + 1) / max(1, len(to_delete_remote))) * 12))
             if progress_callback:
                 progress_callback(
                     f"🗑️ Deleting obsolete cloud chunk {deleted_count + 1}/{len(to_delete_remote)}...",
@@ -549,10 +657,10 @@ class GDriveSync:
                 )
             file_id = remote_chunks[c]
             try:
-                service.files().delete(fileId=file_id).execute()
+                self._execute_with_retry(lambda fid=file_id: service.files().delete(fileId=fid).execute())
                 deleted_count += 1
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[Crypton GDrive Delete Warning] {c}: {e}", file=sys.stderr)
 
         # 5. Clean up any empty remote subfolders
         if deleted_count > 0:

@@ -1,4 +1,4 @@
-# Crypton 🛡️
+# Crypton
 
 <p align="center">
   <img src="crypton.png" width="128" height="128" alt="Crypton Logo">
@@ -9,66 +9,57 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v1.1.0-brightgreen" alt="Version">
+  <a href="https://github.com/Fungus12th/crypton/actions/workflows/ci.yml">
+    <img src="https://github.com/Fungus12th/crypton/actions/workflows/ci.yml/badge.svg" alt="CI Status">
+  </a>
+  <img src="https://img.shields.io/badge/Version-v1.1.1-brightgreen" alt="Version">
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-blue" alt="Platform">
   <img src="https://img.shields.io/badge/Security-AES--256--GCM-success" alt="Cipher">
   <img src="https://img.shields.io/badge/KDF-Argon2id-orange" alt="KDF">
-  <img src="https://img.shields.io/badge/Architecture-Zero--Admin%20Portable-blueviolet" alt="Architecture">
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-yellow" alt="License: MIT">
+  </a>
 </p>
 
 ---
 
 ## 🌟 Overview
 
-**Crypton** is a portable, zero-installation encrypted vault application designed to live directly on generic USB flash drives. It allows you to unlock, browse, edit, and stream your private files on both Linux and Windows with **zero administrative privileges** and **zero host footprint**.
+**Crypton** is a portable, zero-installation encrypted vault designed to live directly on generic USB flash drives. Unlock, browse, edit, and stream your private files across Linux and Windows with **zero admin rights** and **zero plaintext leftover files**.
 
-Unlike conventional full-disk encryption (such as BitLocker or LUKS) which locks you into a single operating system, or tools like VeraCrypt which require installing kernel-level drivers with administrator rights, Crypton runs entirely in user-space:
-- On **Linux**, it mounts as a transparent virtual folder (`Vault_Unlocked`) using Linux FUSE.
-- On **Windows**, it mounts as a native drive letter (`Z:\`) using an embedded localhost WebDAV streaming engine backed by Windows's built-in WebClient service.
+Unlike OS-locked full-disk encryption (BitLocker / LUKS) or kernel-driver containers (VeraCrypt) that require administrator installation, Crypton runs entirely in user-space:
 
-Behind the scenes, files are chunked and encrypted on the fly using **AES-256-GCM** authenticated encryption with keys derived via **Argon2id**. When you click **Lock & Safely Close**, all virtual drives detach, encryption keys are wiped from volatile memory, and no plaintext footprint remains on the host machine.
+```mermaid
+flowchart LR
+    USB["USB Drive (.crypton Encrypted Store)"] --> CORE["Vault Core (Argon2id + HKDF + 64KB AES-256-GCM)"]
+    CORE -->|"Linux (FUSE)"| FUSE["Vault_Unlocked -> Nautilus / Dolphin / Thunar"]
+    CORE -->|"Windows (WebDAV)"| DAV["Z:\\ Virtual Drive + Built-in File Explorer UI"]
+    CORE -->|"Optional Backup"| GDRIVE["Google Drive (Zero-Knowledge Ciphertext Only)"]
+```
+
+- **Linux**: Mounts natively as `Vault_Unlocked` via user-space FUSE — manage files directly in GNOME Files (Nautilus), Dolphin, or Thunar with no size cap.
+- **Windows**: Mounts `Z:\` via an ephemeral localhost WebDAV streaming engine and provides a built-in Windows 10-style File Explorer GUI to bypass Windows WebClient's 50 MB read cap cleanly.
 
 ---
 
 ## 🚀 Key Features
 
-### In-App Explorer GUI & 50 MB WebDAV Limit Bypass
-Upon unlocking, Crypton launches a built-in **File Explorer UI** (`Tiles` & `Details` views, breadcrumb bar, Quick Access & folder tree sidebar, search, keyboard shortcuts, and encrypted empty-folder tracking via `dirs.enc`) alongside the mounted OS drive:
-- On Windows, the built-in WebClient redirector enforces a default **50 MB read cap** (`0x800700DF`) when apps read directly from `Z:\`.
-- When a transfer over `Z:\` exceeds `FileSizeLimitInBytes`, Crypton detects it automatically, brings the Explorer window forward highlighting the file, and lets you **Open** or **Export** files of any size directly through 64 KB AES-256-GCM chunk streaming with zero size limit.
-
-### Zero-Footprint WebDAV Streaming (Windows)
-Replaces legacy upfront drive unpacking. Crypton hosts an in-memory WebDAV server bound to an ephemeral loopback port (`127.0.0.1:0`). When you unlock your vault, files are **never** decrypted upfront to the host `C:\` drive. Directory trees and metadata are read directly from memory, and 64 KB AES-256-GCM chunks are decrypted on-demand only when a file or media stream is requested.
-
-### Transparent FUSE Filesystem (Linux)
-Mounts seamlessly on Linux using user-space FUSE. Files appear directly in your file manager (GNOME Files, Dolphin, Thunar) and can be dragged, opened, or edited in place with zero delay.
-
-### Read-Only "Paranoia" Mode
-When plugging into untrusted public computers (e.g., college computer labs or internet cafes), activate **Paranoia Mode** on the unlock screen. Crypton strictly enforces read-only access at the filesystem layer (`EROFS` on Linux, `HTTP_FORBIDDEN` on Windows), preventing malware or ransomware on the host PC from creating, altering, or deleting files in your vault.
-
-### Real-Time "Safe to Unplug" Telemetry
-Avoid data corruption caused by premature USB removal. Crypton continuously tracks background write-back encryption workers, displaying a live progress bar:
-- `✔ All Data Flushed to USB — Safe to Lock / Unplug` (Emerald Green)
-- `⚡ Syncing to USB: X% (N chunks left) — DO NOT UNPLUG` (Crimson Warning)
-Clicking the lock button safely drains any in-flight write operations before unmounting.
-
-### Zero-Knowledge Cloud Backup (Google Drive)
-Optionally synchronize your vault directly with Google Drive. Google only ever receives encrypted, scrambled ciphertext blocks. OAuth tokens are stored purely in volatile RAM and are wiped the moment the application closes.
-
-### Instant Master Password Rotation (<100ms)
-Change your master vault password in milliseconds without re-encrypting a single file. Crypton uses envelope encryption: Argon2id wraps a 256-bit Master Vault Key (MVK), which in turn derives per-file keys via HKDF-SHA256.
+- **In-App File Explorer UI (Windows)**: `Tiles` and `Details` views, folder tree sidebar, **Copy (`Ctrl+C`)**, **Cut (`Ctrl+X`)**, **Paste (`Ctrl+V`)**, **Move to Folder**, live transfer Cancel, keyboard shortcuts, and **Zero-Footprint In-RAM Preview** for images and text/code.
+- **Linux Native FUSE Dashboard**: Lightweight control window showing real-time write-back telemetry while you work in your native Linux file manager.
+- **50 MB WebDAV Limit Bypass (Windows)**: Files exceeding Windows WebClient's 50 MB read cap (`0x800700DF`) open, preview in RAM, or export directly inside the Explorer UI with zero size restriction.
+- **Read-Only "Paranoia" Mode**: Enforces strict read-only mounts (`EROFS` on Linux FUSE, `HTTP 403` on Windows WebDAV) and blocks temp-disk previews on untrusted host computers.
+- **Real-Time Safe-to-Unplug Telemetry**: Live flush monitor drains asynchronous worker writes before unmounting and tracks active USB chunk flushes.
+- **Zero-Knowledge Cloud Sync (Google Drive)**: Encrypts chunks and manifests client-side before upload; OAuth credentials stay strictly in RAM and are wiped on lock/close.
+- **Instant Password Rotation (<100 ms)**: Envelope key-wrapping rotates your password by re-wrapping only the 256-bit Master Vault Key (`vault.header`), without re-encrypting vault files.
 
 ---
 
-## 💾 Hardware Reality & Write-Back Caching
+## 💾 RAM Write-Back Staging
 
-USB flash memory drives (especially budget thumb drives formatted to FAT32) suffer from notoriously poor 4 KB random-write performance—often dropping below 1 MB/s when saving documents or small files—alongside strictly limited NAND flash cell endurance.
+Budget USB flash drives formatted as FAT32 suffer heavily from fragmented 4 KB random writes and limited NAND write endurance. Crypton shields the drive with RAM-first staging:
 
-Crypton does not claim to magically alter the physical write limits of flash silicon. Instead, it employs an **asynchronous RAM write-back cache** designed to protect your hardware and keep your workflow smooth:
-
-1. **Protects Flash NAND Lifespan**: Instead of punishing the USB drive with thousands of fragmented 4 KB random writes, incoming changes are briefly buffered in volatile system RAM (`/dev/shm` on Linux, in-memory buffers on Windows).
-2. **Sequential Batch Writes**: Buffered data is packaged into sequential, authenticated 64 KB AES-256-GCM blocks and flushed to the USB storage by background worker pools, significantly reducing flash cell wear.
-3. **Responsive UI**: File managers do not freeze during drag-and-drop operations, and the live flush tracker keeps you informed of the exact moment physical writes are safely committed to disk.
+1. **Linux**: Small files (`<= ram_limit_mb`, default 32 MB) stage inside a private `0o700` `/dev/shm` tmpfs cache and flush sequentially in 64 KB AES-256-GCM chunks; larger files spill safely to `.crypton/tmp`.
+2. **Windows**: Incoming WebDAV writes buffer in volatile RAM up to `ram_limit_mb` and automatically spool larger payloads to `.crypton/tmp`, streaming encrypted blocks to USB without exhausting host memory.
 
 ---
 
@@ -76,81 +67,81 @@ Crypton does not claim to magically alter the physical write limits of flash sil
 
 | Security Layer | Specification | Implementation Detail |
 | :--- | :--- | :--- |
-| **Key Derivation Function (KDF)** | **Argon2id** | `memory_cost=64MB`, `time_cost=3`, `parallelism=4` (GPU/ASIC-resistant) |
-| **Master Vault Key (MVK)** | 256-bit CSPRNG | Generated via `os.urandom(32)` |
-| **Key Wrapping** | **AES-256-GCM** | 96-bit unique IV, 128-bit authentication tag |
-| **Per-File Key Derivation** | **HKDF-SHA256** | Salted with unique File UUID, derived from MVK |
-| **Data Block Encryption** | **AES-256-GCM (64 KB Chunks)** | Per-chunk monotonic nonce counter + chunk index AAD |
-| **Manifest & Folders** | Encrypted JSON (`manifest.enc`, `dirs.enc`) | Authenticated with dedicated manifest sub-key |
-| **Memory Security** | Volatile RAM Only | Master keys and OAuth tokens purged on vault lock and window close |
+| **KDF** | **Argon2id** | Configurable presets: Standard (`64 MB`, `t=3`), High (`128 MB`, `t=4`), Paranoia (`256 MB`, `t=5`) |
+| **Master Vault Key** | **256-bit CSPRNG** | Generated via `os.urandom(32)` and wrapped by KEK |
+| **Key Wrapping** | **AES-256-GCM** | 96-bit unique nonce + 128-bit authentication tag (`vault.header`) |
+| **Per-File Keys** | **HKDF-SHA256** | Independent File Encryption Key derived from MVK + file UUID |
+| **Block Cipher** | **AES-256-GCM (64 KB chunks)** | Monotonic chunk nonce + chunk index & EOF flag AAD |
+| **Directory Privacy** | **HMAC-SHA256 + Encrypted Index** | Obfuscated disk folders + `manifest.enc` / `dirs.enc` |
+| **Local WebDAV Guard** | **Loopback Origin/Host Middleware** | Blocks browser CSRF (`Origin`/`Referer`/`Sec-Fetch-*`) and foreign `Host` headers |
 
 ---
 
 ## 📥 Getting Started
 
-### Method 1: Portable Executable (No Python Required)
-You can launch Crypton directly from the root of your USB drive:
-- **Windows:** Double-click `Crypton.exe` (or run `BUILD_WINDOWS_CRYPTON.bat` to build locally).
-- **Linux:** Run `./crypton-linux.exe` directly from the drive.
+### Option 1: Portable Binary from Releases
+Download the latest release binary directly onto your USB drive:
+- **Windows**: Double-click `Crypton.exe`.
+- **Linux**: Make executable (or keep the `.exe` suffix on FAT32 USB drives mounted with `showexec`) and run `./crypton-linux` or `./crypton-linux.exe`.
 
-### Method 2: Running from Source
-
+### Option 2: Run from Source
 ```bash
-# 1. Clone the repository
 git clone https://github.com/Fungus12th/crypton.git
 cd crypton
-
-# 2. Install dependencies
-pip install .
-
-# 3. Launch the GUI
+pip install -e .
 crypton
 ```
 
 ---
 
+## ☁️ Google Drive OAuth Setup (`client_secrets.json`)
+
+Because Crypton uses an OAuth Desktop client with the least-privilege `drive.file` scope and ships no hardcoded private secret:
+
+1. Open [Google Cloud Console](https://console.cloud.google.com/) and create a project (e.g., `Crypton Backup`).
+2. Under **APIs & Services -> Library**, enable the **Google Drive API**.
+3. Under **APIs & Services -> OAuth consent screen**, configure External testing access and add your Google account under **Test users**.
+4. Under **Credentials -> Create Credentials -> OAuth client ID -> Desktop app**, download the JSON file (`client_secrets.json`) and load it inside **Sync with Google Drive -> Load client_secrets.json** (or place it alongside the executable / `.crypton/`).
+
+> Alternatively, set `CRYPTON_GDRIVE_CLIENT_ID` and `CRYPTON_GDRIVE_CLIENT_SECRET` (or `CRYPTON_GDRIVE_CLIENT_CONFIG`) in your environment.
+
+---
+
 ## 💻 Command-Line Interface
 
-For server environments, headless machines, or script automation:
-
 ```bash
-# Initialize a new vault on a pendrive
 crypton init /media/user/MY_USB
-
-# View public vault header metadata
 crypton info /media/user/MY_USB
-
-# Unlock and verify master password
 crypton unlock /media/user/MY_USB
-
-# Encrypt and add a file into the vault
 crypton add document.pdf --drive /media/user/MY_USB
-
-# List encrypted files in vault
 crypton list /media/user/MY_USB
-
-# Decrypt and extract a file to your local drive
 crypton extract document.pdf ./restored.pdf --drive /media/user/MY_USB
-
-# Rotate vault password in milliseconds
 crypton change-password /media/user/MY_USB
+crypton config /media/user/MY_USB --ram-limit 64
+crypton sync /media/user/MY_USB --local
 ```
 
 ---
 
-## ⚙️ Building Standalone Binaries
+## ⚙️ Building Standalone Binaries & Tests
 
-Crypton includes automated PyInstaller build configurations for both platforms:
-
-### Linux Binary
 ```bash
+# Run automated test suite
+python -m pytest -v
+
+# Build Linux binary (dist/crypton-linux)
 pyinstaller crypton-linux.spec --noconfirm
-# Output located at: dist/crypton-linux
 ```
 
-### Windows Binary
-On Windows, run the included batch script:
+On Windows, run the included script (which runs `pytest` before compiling):
 ```cmd
 build-windows.bat
-# Automatically builds dist\crypton-windows.exe and updates Crypton.exe
 ```
+
+GitHub Actions in [.github/workflows/release.yml](.github/workflows/release.yml) also builds both `Crypton.exe` and `crypton-linux` automatically whenever a `v*` tag is pushed.
+
+---
+
+## 📄 License
+
+Released under the [MIT License](LICENSE).

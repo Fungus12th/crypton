@@ -16,6 +16,8 @@ from typing import Callable, Dict, List, Optional, Tuple
 import customtkinter as ctk
 from PIL import Image, ImageDraw, ImageFont
 
+from crypton.core.vault import format_size
+
 # Windows 10 File Explorer visual palette
 WIN10 = {
     "bg": "#FFFFFF",
@@ -105,20 +107,6 @@ class VaultEntry:
     icon_kind: str = "file"
 
 
-def format_size(num_bytes: int) -> str:
-    """Format byte size cleanly matching Windows Explorer units."""
-    if num_bytes < 1024:
-        return f"{num_bytes} B"
-    for unit in ("KB", "MB", "GB", "TB"):
-        num_bytes_f = num_bytes / 1024.0
-        if num_bytes_f < 1024.0 or unit == "TB":
-            if unit == "KB":
-                return f"{max(1, round(num_bytes_f)):,} KB"
-            return f"{num_bytes_f:,.1f} {unit}"
-        num_bytes = int(num_bytes_f)
-    return f"{num_bytes} B"
-
-
 def format_mtime(ts: float) -> str:
     """Format epoch timestamp in Windows Explorer short datetime style."""
     if not ts:
@@ -130,6 +118,20 @@ def format_mtime(ts: float) -> str:
 
 
 INVALID_WIN_CHARS = set('<>:"/\\|?*')
+
+PREVIEW_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"}
+PREVIEW_TEXT_EXTS = {
+    ".txt", ".md", ".json", ".py", ".rs", ".c", ".cpp", ".h",
+    ".js", ".ts", ".csv", ".log", ".ini", ".cfg", ".yaml", ".yml",
+    ".xml", ".html", ".css", ".bat", ".sh",
+}
+PREVIEW_EXTS = PREVIEW_IMAGE_EXTS | PREVIEW_TEXT_EXTS
+
+
+def is_previewable_filename(name: str) -> bool:
+    """Return True if filename extension is supported by the zero-footprint in-RAM previewer."""
+    _, ext = os.path.splitext(name.lower())
+    return ext in PREVIEW_EXTS
 
 
 def is_valid_entry_name(name: str) -> bool:
@@ -341,10 +343,13 @@ class WindowsExplorerFrame(ctk.CTkFrame):
         get_flush_status_cb: Optional[Callable[[], dict]] = None,
         get_change_token_cb: Optional[Callable[[], object]] = None,
         on_open_file: Optional[Callable[[VaultEntry], None]] = None,
+        on_preview_file: Optional[Callable[[VaultEntry], None]] = None,
         on_import_files: Optional[Callable[[str], None]] = None,
         on_import_folder: Optional[Callable[[str], None]] = None,
         on_export_entries: Optional[Callable[[List[VaultEntry]], None]] = None,
         on_new_folder: Optional[Callable[[str, str], None]] = None,
+        on_copy_entries: Optional[Callable[[List[VaultEntry], str], None]] = None,
+        on_move_entries: Optional[Callable[[List[VaultEntry], str], None]] = None,
         on_rename_entry: Optional[Callable[[VaultEntry, str], None]] = None,
         on_delete_entries: Optional[Callable[[List[VaultEntry]], None]] = None,
         on_lock_vault: Optional[Callable[[], None]] = None,
@@ -353,6 +358,7 @@ class WindowsExplorerFrame(ctk.CTkFrame):
         on_open_os_explorer: Optional[Callable[[], None]] = None,
         on_change_password: Optional[Callable[[], None]] = None,
         on_dev_settings: Optional[Callable[[], None]] = None,
+        app_version: str = "",
         **kwargs,
     ):
         super().__init__(master, fg_color=WIN10["bg"], corner_radius=0, **kwargs)
@@ -366,10 +372,13 @@ class WindowsExplorerFrame(ctk.CTkFrame):
         self.get_flush_status_cb = get_flush_status_cb
         self.get_change_token_cb = get_change_token_cb
         self.on_open_file = on_open_file
+        self.on_preview_file = on_preview_file
         self.on_import_files = on_import_files
         self.on_import_folder = on_import_folder
         self.on_export_entries = on_export_entries
         self.on_new_folder = on_new_folder
+        self.on_copy_entries = on_copy_entries
+        self.on_move_entries = on_move_entries
         self.on_rename_entry = on_rename_entry
         self.on_delete_entries = on_delete_entries
         self.on_lock_vault = on_lock_vault
@@ -378,6 +387,7 @@ class WindowsExplorerFrame(ctk.CTkFrame):
         self.on_open_os_explorer = on_open_os_explorer
         self.on_change_password = on_change_password
         self.on_dev_settings = on_dev_settings
+        self.app_version = app_version
 
         self.icons = ExplorerIconFactory()
         self.current_path: str = ""  # "" = Vault Root; e.g. "Documents/Work"
@@ -391,10 +401,15 @@ class WindowsExplorerFrame(ctk.CTkFrame):
         self._entries: List[VaultEntry] = []
         self._filtered_entries: List[VaultEntry] = []
         self._selected_paths: set[str] = set()
+        self._cut_entries: List[VaultEntry] = []
+        self._copy_entries: List[VaultEntry] = []
+        self._cancel_transfer_cb: Optional[Callable[[], None]] = None
         self._tile_widgets: Dict[str, ctk.CTkFrame] = {}
         self._tree_id_to_entry: Dict[str, VaultEntry] = {}
         self._poll_job: Optional[str] = None
         self._last_change_token: object = None
+        self._last_flush_badge_state: Optional[tuple] = None
+        self._file_menu: Optional[tk.Menu] = None
         self._last_grid_cols: int = 0
         self._resize_after_id: Optional[str] = None
         self._banner_frame: Optional[ctk.CTkFrame] = None
@@ -567,33 +582,60 @@ class WindowsExplorerFrame(ctk.CTkFrame):
                 lambda: self.on_import_files(self.current_path) if self.on_import_files else None,
                 disabled=self.read_only,
                 accent=not self.read_only,
-                width=92,
+                width=82,
             )
             self._make_ribbon_btn(
                 inner,
-                "+ Import Folder",
+                "+ Folder",
                 lambda: self.on_import_folder(self.current_path) if self.on_import_folder else None,
                 disabled=self.read_only,
-                width=96,
+                width=66,
             )
             self._make_ribbon_btn(
                 inner,
                 "New Folder",
                 self._prompt_new_folder,
                 disabled=self.read_only,
-                width=80,
+                width=74,
             )
             self._make_ribbon_sep(inner)
-            self._make_ribbon_btn(inner, "Open", self._open_selected, width=56)
-            self._make_ribbon_btn(inner, "Export / Save", self._export_selected, width=90)
+            self._make_ribbon_btn(inner, "Open", self._open_selected, width=46)
+            if self.on_preview_file:
+                self._make_ribbon_btn(inner, "Preview", self._preview_selected, width=56)
+            self._make_ribbon_btn(inner, "Export", self._export_selected, width=54)
             self._make_ribbon_sep(inner)
-            self._make_ribbon_btn(inner, "Rename", self._rename_selected, disabled=self.read_only, width=64)
-            self._make_ribbon_btn(inner, "Delete", self._delete_selected, disabled=self.read_only, width=60)
-            self._make_ribbon_sep(inner)
-            self._make_ribbon_btn(inner, "Select All", self._select_all, width=70)
+            has_paste = (bool(self._copy_entries) and bool(self.on_copy_entries)) or (
+                bool(self._cut_entries) and bool(self.on_move_entries)
+            )
+            self._make_ribbon_btn(
+                inner,
+                "Copy",
+                self._copy_selected,
+                disabled=self.read_only or not self.on_copy_entries,
+                width=46,
+            )
+            self._make_ribbon_btn(inner, "Cut", self._cut_selected, disabled=self.read_only, width=40)
+            self._make_ribbon_btn(
+                inner,
+                "Paste",
+                self._paste_here,
+                disabled=self.read_only or not has_paste,
+                accent=bool(has_paste and not self.read_only),
+                width=46,
+            )
+            self._make_ribbon_btn(
+                inner,
+                "Move",
+                self._move_selected_dialog,
+                disabled=self.read_only or not self.on_move_entries,
+                width=46,
+            )
+            self._make_ribbon_btn(inner, "Rename", self._rename_selected, disabled=self.read_only, width=56)
+            self._make_ribbon_btn(inner, "Delete", self._delete_selected, disabled=self.read_only, width=52)
             if self.on_open_os_explorer:
-                os_label = f"Open {self.mountpoint_label}" if self.mountpoint_label else "Open OS Folder"
-                self._make_ribbon_btn(inner, os_label, self.on_open_os_explorer, width=88)
+                self._make_ribbon_sep(inner)
+                os_label = f"Open {self.mountpoint_label}" if self.mountpoint_label else "OS Folder"
+                self._make_ribbon_btn(inner, os_label, self.on_open_os_explorer, width=76)
 
         elif self.active_ribbon_tab == "Share":
             self._make_ribbon_btn(
@@ -640,16 +682,19 @@ class WindowsExplorerFrame(ctk.CTkFrame):
             self._make_ribbon_btn(inner, "Refresh", self.refresh_view, width=72)
 
     def _show_file_menu(self) -> None:
-        menu = tk.Menu(
-            self,
-            tearoff=0,
-            bg="#FFFFFF",
-            fg=WIN10["text"],
-            activebackground=WIN10["item_hover"],
-            activeforeground=WIN10["text"],
-            relief="solid",
-            bd=1,
-        )
+        if self._file_menu is None:
+            self._file_menu = tk.Menu(
+                self,
+                tearoff=0,
+                bg="#FFFFFF",
+                fg=WIN10["text"],
+                activebackground=WIN10["item_hover"],
+                activeforeground=WIN10["text"],
+                relief="solid",
+                bd=1,
+            )
+        menu = self._file_menu
+        menu.delete(0, "end")
         menu.add_command(label="Import Files into Current Folder...", command=lambda: self.on_import_files(self.current_path) if self.on_import_files else None, state="disabled" if self.read_only else "normal")
         if self.on_open_os_explorer:
             os_lbl = f"Open in OS Explorer ({self.mountpoint_label})" if self.mountpoint_label else "Open in OS File Manager"
@@ -661,6 +706,9 @@ class WindowsExplorerFrame(ctk.CTkFrame):
         if self.on_dev_settings:
             menu.add_command(label="RAM Staging & Performance Settings...", command=self.on_dev_settings)
         menu.add_command(label="Google Drive Backup...", command=lambda: self.on_sync_cloud() if self.on_sync_cloud else None)
+        if self.app_version:
+            menu.add_separator()
+            menu.add_command(label=f"Crypton v{self.app_version}", state="disabled")
         menu.add_separator()
         menu.add_command(label="Lock & Close Vault", command=lambda: self.on_lock_vault() if self.on_lock_vault else None)
         bx = self.btn_tab_file.winfo_rootx()
@@ -971,6 +1019,19 @@ class WindowsExplorerFrame(ctk.CTkFrame):
         )
         self.btn_mode_details.pack(side="right", padx=2, pady=2)
 
+        self.btn_cancel_transfer = ctk.CTkButton(
+            status,
+            text="✕ Cancel",
+            width=66,
+            height=20,
+            corner_radius=3,
+            fg_color=WIN10["danger"],
+            hover_color=WIN10["danger_hover"],
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
+            command=lambda: self._cancel_transfer_cb() if self._cancel_transfer_cb else None,
+        )
+
         self.lbl_item_count = ctk.CTkLabel(
             status,
             text="0 items",
@@ -1008,11 +1069,16 @@ class WindowsExplorerFrame(ctk.CTkFrame):
             bd=1,
         )
         self.ctx_menu.add_command(label="Open", command=self._open_selected)
+        self.ctx_menu.add_command(label="Preview in RAM (Zero Disk)", command=self._preview_selected)
         self.ctx_menu.add_command(label="Export / Save to PC...", command=self._export_selected)
         self.ctx_menu.add_separator()
         self.ctx_menu.add_command(label="New Folder", command=self._prompt_new_folder)
-        self.ctx_menu.add_command(label="Rename", command=self._rename_selected)
-        self.ctx_menu.add_command(label="Delete", command=self._delete_selected)
+        self.ctx_menu.add_command(label="Copy (Ctrl+C)", command=self._copy_selected)
+        self.ctx_menu.add_command(label="Cut (Ctrl+X)", command=self._cut_selected)
+        self.ctx_menu.add_command(label="Paste Here (Ctrl+V)", command=self._paste_here)
+        self.ctx_menu.add_command(label="Move to Folder...", command=self._move_selected_dialog)
+        self.ctx_menu.add_command(label="Rename (F2)", command=self._rename_selected)
+        self.ctx_menu.add_command(label="Delete (Del)", command=self._delete_selected)
         self.ctx_menu.add_separator()
         self.ctx_menu.add_command(label="Properties", command=self._show_properties)
 
@@ -1602,6 +1668,114 @@ class WindowsExplorerFrame(ctk.CTkFrame):
             if self.on_rename_entry:
                 self.on_rename_entry(entry, clean)
 
+    def _preview_selected(self) -> None:
+        sel = self._get_selected_entries()
+        if len(sel) != 1 or sel[0].is_dir:
+            messagebox.showinfo("Preview in RAM", "Please select a single file to preview.")
+            return
+        if self.on_preview_file:
+            self.on_preview_file(sel[0])
+
+    def _copy_selected(self) -> None:
+        if self.read_only or not self.on_copy_entries:
+            return
+        sel = self._get_selected_entries()
+        if not sel:
+            return
+        self._copy_entries = list(sel)
+        self._cut_entries.clear()
+        if self.active_ribbon_tab == "Home":
+            self._render_ribbon_contents()
+        self.set_transfer_status(f"Copied {len(sel)} item(s) — navigate to destination and press Ctrl+V to paste a copy")
+
+    def _cut_selected(self) -> None:
+        if self.read_only:
+            return
+        sel = self._get_selected_entries()
+        if not sel:
+            return
+        self._cut_entries = list(sel)
+        self._copy_entries.clear()
+        if self.active_ribbon_tab == "Home":
+            self._render_ribbon_contents()
+        self.set_transfer_status(f"Cut {len(sel)} item(s) — navigate to destination and press Ctrl+V to move")
+
+    def _paste_here(self) -> None:
+        if self.read_only:
+            return
+        if self._copy_entries and self.on_copy_entries:
+            items = list(self._copy_entries)
+            self.on_copy_entries(items, self.current_path)
+            return
+        if not self._cut_entries or not self.on_move_entries:
+            return
+        items = list(self._cut_entries)
+        self._cut_entries.clear()
+        if self.active_ribbon_tab == "Home":
+            self._render_ribbon_contents()
+        self.set_transfer_status(None)
+        self.on_move_entries(items, self.current_path)
+
+    def _move_selected_dialog(self) -> None:
+        if self.read_only or not self.on_move_entries:
+            return
+        sel = self._get_selected_entries()
+        if not sel:
+            messagebox.showinfo("Move", "Select one or more files or folders to move.")
+            return
+
+        selected_dirs = {e.rel_path for e in sel if e.is_dir}
+        all_dirs = []
+        try:
+            for d in sorted(set(self.list_folders_tree_cb())):
+                clean = d.strip("/")
+                if not clean:
+                    continue
+                if any(clean == sd or clean.startswith(sd + "/") for sd in selected_dirs):
+                    continue
+                all_dirs.append(clean)
+        except Exception:
+            pass
+
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("Move Items to Folder")
+        dlg.geometry("380x190")
+        dlg.resizable(False, False)
+        dlg.transient(self.winfo_toplevel())
+        dlg.grab_set()
+
+        ctk.CTkLabel(
+            dlg,
+            text=f"Move {len(sel)} selected item(s) into:",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+        ).pack(padx=16, pady=(16, 8), anchor="w")
+
+        choices = ["Vault Root (/)"] + [f"/{d}" for d in all_dirs]
+        var_choice = tk.StringVar(value=f"/{self.current_path}" if self.current_path else "Vault Root (/)")
+        opt = ctk.CTkOptionMenu(dlg, values=choices, variable=var_choice, width=340, height=32)
+        opt.pack(padx=16, pady=6)
+
+        btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        btn_row.pack(fill="x", padx=16, pady=(14, 12))
+
+        def _confirm():
+            picked = var_choice.get()
+            target_dir = "" if picked == "Vault Root (/)" else picked.strip("/")
+            dlg.destroy()
+            self.on_move_entries(sel, target_dir)
+
+        ctk.CTkButton(btn_row, text="Move Here", width=110, height=32, command=_confirm).pack(side="right", padx=(8, 0))
+        ctk.CTkButton(
+            btn_row,
+            text="Cancel",
+            width=90,
+            height=32,
+            fg_color="transparent",
+            border_width=1,
+            text_color=WIN10["text"],
+            command=dlg.destroy,
+        ).pack(side="right")
+
     def _delete_selected(self) -> None:
         if self.read_only:
             return
@@ -1666,6 +1840,12 @@ class WindowsExplorerFrame(ctk.CTkFrame):
             ("<BackSpace>", _guard(self.go_up)),
             ("<Control-a>", _guard(self._select_all)),
             ("<Control-A>", _guard(self._select_all)),
+            ("<Control-c>", _guard(self._copy_selected)),
+            ("<Control-C>", _guard(self._copy_selected)),
+            ("<Control-x>", _guard(self._cut_selected)),
+            ("<Control-X>", _guard(self._cut_selected)),
+            ("<Control-v>", _guard(self._paste_here)),
+            ("<Control-V>", _guard(self._paste_here)),
             ("<Return>", _guard(self._open_selected, allow_native_button=False)),
         ]
         for seq, cb in bindings:
@@ -1678,11 +1858,31 @@ class WindowsExplorerFrame(ctk.CTkFrame):
         sel = self._get_selected_entries()
         has_sel = len(sel) > 0
         single_sel = len(sel) == 1
+        can_preview = (
+            single_sel
+            and (not sel[0].is_dir)
+            and bool(self.on_preview_file)
+            and is_previewable_filename(sel[0].name)
+        )
+        can_paste = (bool(self._copy_entries) and bool(self.on_copy_entries)) or (
+            bool(self._cut_entries) and bool(self.on_move_entries)
+        )
         self.ctx_menu.entryconfigure("Open", state="normal" if has_sel else "disabled")
+        self.ctx_menu.entryconfigure("Preview in RAM (Zero Disk)", state="normal" if can_preview else "disabled")
         self.ctx_menu.entryconfigure("Export / Save to PC...", state="normal" if has_sel else "disabled")
         self.ctx_menu.entryconfigure("New Folder", state="disabled" if self.read_only else "normal")
-        self.ctx_menu.entryconfigure("Rename", state="normal" if (single_sel and not self.read_only) else "disabled")
-        self.ctx_menu.entryconfigure("Delete", state="normal" if (has_sel and not self.read_only) else "disabled")
+        self.ctx_menu.entryconfigure("Copy (Ctrl+C)", state="normal" if (has_sel and self.on_copy_entries and not self.read_only) else "disabled")
+        self.ctx_menu.entryconfigure("Cut (Ctrl+X)", state="normal" if (has_sel and not self.read_only) else "disabled")
+        self.ctx_menu.entryconfigure(
+            "Paste Here (Ctrl+V)",
+            state="normal" if (can_paste and not self.read_only) else "disabled",
+        )
+        self.ctx_menu.entryconfigure(
+            "Move to Folder...",
+            state="normal" if (has_sel and self.on_move_entries and not self.read_only) else "disabled",
+        )
+        self.ctx_menu.entryconfigure("Rename (F2)", state="normal" if (single_sel and not self.read_only) else "disabled")
+        self.ctx_menu.entryconfigure("Delete (Del)", state="normal" if (has_sel and not self.read_only) else "disabled")
         self.ctx_menu.tk_popup(event.x_root, event.y_root)
 
     def select_and_focus(self, rel_path: str) -> None:
@@ -1702,8 +1902,19 @@ class WindowsExplorerFrame(ctk.CTkFrame):
                     break
         self._update_status_counts()
 
-    def set_transfer_status(self, message: Optional[str]) -> None:
-        """Update bottom-bar live import/export/open status text safely."""
+    def set_transfer_status(
+        self,
+        message: Optional[str],
+        cancel_cb: Optional[Callable[[], None]] = None,
+    ) -> None:
+        """Update bottom-bar live import/export/open status text and optional Cancel CTA."""
+        self._cancel_transfer_cb = cancel_cb if (message and cancel_cb) else None
+        if hasattr(self, "btn_cancel_transfer") and self.btn_cancel_transfer.winfo_exists():
+            if self._cancel_transfer_cb is not None:
+                if not self.btn_cancel_transfer.winfo_manager():
+                    self.btn_cancel_transfer.pack(side="right", padx=(4, 6), pady=3)
+            elif self.btn_cancel_transfer.winfo_manager():
+                self.btn_cancel_transfer.pack_forget()
         if hasattr(self, "lbl_transfer_status") and self.lbl_transfer_status.winfo_exists():
             self.lbl_transfer_status.configure(text=message or "")
 
@@ -1738,18 +1949,23 @@ class WindowsExplorerFrame(ctk.CTkFrame):
                 if st.get("is_flushing", False):
                     pct = st.get("progress_pct", 0.0)
                     rem = st.get("pending_chunks", 0)
-                    self.lbl_flush_badge.configure(
-                        text=f"⚡ Flushing to USB: {pct:.0f}% ({rem} chunks) — DO NOT UNPLUG",
-                        text_color=WIN10["danger"],
-                    )
+                    state_tok = ("flushing", int(pct), rem)
+                    if state_tok != self._last_flush_badge_state:
+                        self._last_flush_badge_state = state_tok
+                        self.lbl_flush_badge.configure(
+                            text=f"⚡ Flushing to USB: {pct:.0f}% ({rem} chunks) — DO NOT UNPLUG",
+                            text_color=WIN10["danger"],
+                        )
                 else:
-                    self.lbl_flush_badge.configure(
-                        text="✔ All Data Flushed — Safe to Lock / Unplug",
-                        text_color=WIN10["safe_green"],
-                    )
+                    if self._last_flush_badge_state != ("idle",):
+                        self._last_flush_badge_state = ("idle",)
+                        self.lbl_flush_badge.configure(
+                            text="✔ All Data Flushed — Safe to Lock / Unplug",
+                            text_color=WIN10["safe_green"],
+                        )
         except Exception:
             pass
-        self._poll_job = self.after(200, self._poll_flush_status)
+        self._poll_job = self.after(400, self._poll_flush_status)
 
     def destroy(self) -> None:
         try:

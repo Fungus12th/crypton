@@ -19,7 +19,7 @@ except ImportError:
     Operations = object
 
 from crypton.core.vault import VaultManager, VaultError
-from crypton.core.crypto import derive_file_key, encrypt_file, decrypt_file, FlushTracker, CHUNK_SIZE
+from crypton.core.crypto import derive_file_key, encrypt_stream, decrypt_file, FlushTracker, CHUNK_SIZE
 
 
 DEFAULT_RAM_LIMIT_MB = 32
@@ -34,7 +34,11 @@ class CryptonFS(Operations):
         self.read_only = bool(read_only)
         self.tracker = FlushTracker()
         self.tmp_dir = os.path.join(drive_path, ".crypton", "tmp")
-        os.makedirs(self.tmp_dir, exist_ok=True)
+        os.makedirs(self.tmp_dir, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(self.tmp_dir, 0o700)
+        except OSError:
+            pass
 
         if ram_limit_mb is None:
             settings = VaultManager.get_settings(drive_path)
@@ -42,12 +46,23 @@ class CryptonFS(Operations):
         self.ram_limit = int(ram_limit_mb) * 1024 * 1024
 
         drive_hash = hashlib.sha256(drive_path.encode()).hexdigest()[:10]
+        self.disk_staging_dir = os.path.join(self.tmp_dir, f"stg_{drive_hash}")
+        os.makedirs(self.disk_staging_dir, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(self.disk_staging_dir, 0o700)
+        except OSError:
+            pass
+
         # High-speed RAM staging cache (/dev/shm) to eliminate USB flash bottlenecks
         if os.path.isdir("/dev/shm"):
             self.staging_dir = f"/dev/shm/crypton_{drive_hash}"
         else:
-            self.staging_dir = os.path.join(self.tmp_dir, f"stg_{drive_hash}")
-        os.makedirs(self.staging_dir, exist_ok=True)
+            self.staging_dir = self.disk_staging_dir
+        os.makedirs(self.staging_dir, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(self.staging_dir, 0o700)
+        except OSError:
+            pass
 
         self.manifest = VaultManager._load_manifest(drive_path, mvk)
         self.virtual_dirs = set()
@@ -75,15 +90,48 @@ class CryptonFS(Operations):
     def _clean_path(self, path: str) -> str:
         return path.replace("\\", "/").strip("/")
 
-    def _staging_path(self, rel: str, create_parent: bool = False) -> str:
+    def _staging_roots(self) -> tuple:
+        if self.disk_staging_dir != self.staging_dir:
+            return (self.staging_dir, self.disk_staging_dir)
+        return (self.staging_dir,)
+
+    def _staging_path(self, rel: str, create_parent: bool = False, on_disk: bool = False) -> str:
         clean = self._clean_path(rel)
-        target = os.path.join(self.staging_dir, *clean.split("/")) if clean else self.staging_dir
+        base = self.disk_staging_dir if (on_disk and self.disk_staging_dir != self.staging_dir) else self.staging_dir
+        target = os.path.join(base, *clean.split("/")) if clean else base
         if create_parent and clean:
-            os.makedirs(os.path.dirname(target), exist_ok=True)
+            parent = os.path.dirname(target)
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
         return target
 
+    def _find_staging_file(self, rel: str) -> Optional[str]:
+        clean = self._clean_path(rel)
+        if not clean:
+            return None
+        for root in self._staging_roots():
+            candidate = os.path.join(root, *clean.split("/"))
+            if os.path.isfile(candidate):
+                return candidate
+        return None
+
+    def _find_staging_dir(self, rel: str) -> Optional[str]:
+        clean = self._clean_path(rel)
+        for root in self._staging_roots():
+            candidate = os.path.join(root, *clean.split("/")) if clean else root
+            if os.path.isdir(candidate):
+                return candidate
+        return None
+
+    def _discard_pending_task(self, task) -> None:
+        with self._lock:
+            self._pending_tasks.discard(task)
+
     def _get_file_staging_path(self, rel: str) -> str:
-        return self._staging_path(rel, create_parent=True)
+        return self._find_staging_file(rel) or self._staging_path(rel, create_parent=True)
 
     def _wait_pending_tasks(self) -> None:
         with self._lock:
@@ -93,12 +141,13 @@ class CryptonFS(Operations):
 
     def _get_all_active_files(self) -> set:
         active = set(self.manifest.keys())
-        if os.path.isdir(self.staging_dir):
-            for root, _, files in os.walk(self.staging_dir):
-                for f in files:
-                    full = os.path.join(root, f)
-                    rel = os.path.relpath(full, self.staging_dir).replace("\\", "/")
-                    active.add(rel)
+        for stg_root in self._staging_roots():
+            if os.path.isdir(stg_root):
+                for root, _, files in os.walk(stg_root):
+                    for f in files:
+                        full = os.path.join(root, f)
+                        rel = os.path.relpath(full, stg_root).replace("\\", "/")
+                        active.add(rel)
         return active
 
     def flush_manifest(self, force: bool = False):
@@ -114,15 +163,16 @@ class CryptonFS(Operations):
                 self._manifest_write_count = 0
 
     def cleanup(self):
-        """Wait for pending background encryptions, flush manifest, and clean staging cache."""
+        """Wait for pending background encryptions, flush manifest, and clean staging caches."""
         # Wait for all background encryption tasks to complete
         self._executor.shutdown(wait=True)
         self.flush_manifest(force=True)
-        if self.staging_dir and os.path.isdir(self.staging_dir):
-            try:
-                shutil.rmtree(self.staging_dir, ignore_errors=True)
-            except OSError:
-                pass
+        for stg_root in self._staging_roots():
+            if stg_root and os.path.isdir(stg_root):
+                try:
+                    shutil.rmtree(stg_root, ignore_errors=True)
+                except OSError:
+                    pass
 
     def _init_virtual_dirs(self):
         """Pre-populate virtual directories from manifest file paths and dirs.enc."""
@@ -156,26 +206,28 @@ class CryptonFS(Operations):
                 if rel_p in open_writing:
                     continue
                 self._write_generations[rel_p] = self._write_generations.get(rel_p, 0) + 1
-                stg = self._staging_path(rel_p, create_parent=False)
-                if os.path.isfile(stg):
-                    try:
-                        os.remove(stg)
-                    except OSError:
-                        pass
+                for root in self._staging_roots():
+                    stg = os.path.join(root, *rel_p.split("/"))
+                    if os.path.isfile(stg):
+                        try:
+                            os.remove(stg)
+                        except OSError:
+                            pass
 
             self.manifest = new_manifest
             self._init_virtual_dirs()
-            if os.path.isdir(self.staging_dir):
-                for root, dirs, _ in os.walk(self.staging_dir, topdown=False):
-                    for d in dirs:
-                        full_d = os.path.join(root, d)
-                        rel_d = os.path.relpath(full_d, self.staging_dir).replace("\\", "/")
-                        if ("/" + rel_d) not in self.virtual_dirs:
-                            try:
-                                if not os.listdir(full_d):
-                                    os.rmdir(full_d)
-                            except OSError:
-                                pass
+            for stg_root in self._staging_roots():
+                if os.path.isdir(stg_root):
+                    for root, dirs, _ in os.walk(stg_root, topdown=False):
+                        for d in dirs:
+                            full_d = os.path.join(root, d)
+                            rel_d = os.path.relpath(full_d, stg_root).replace("\\", "/")
+                            if ("/" + rel_d) not in self.virtual_dirs:
+                                try:
+                                    if not os.listdir(full_d):
+                                        os.rmdir(full_d)
+                                except OSError:
+                                    pass
             self._manifest_dirty = False
             self._change_seq += 1
 
@@ -203,8 +255,8 @@ class CryptonFS(Operations):
         norm_path = "/" if not rel else "/" + rel
 
         with self._lock:
-            stg = self._staging_path(rel, create_parent=False)
-            if rel and os.path.isfile(stg):
+            stg = self._find_staging_file(rel)
+            if rel and stg:
                 try:
                     st = os.stat(stg)
                     return {
@@ -235,7 +287,7 @@ class CryptonFS(Operations):
             if (
                 norm_path == "/"
                 or norm_path in self.virtual_dirs
-                or (rel and os.path.isdir(stg))
+                or (rel and self._find_staging_dir(rel) is not None)
                 or any(k.startswith(prefix) for k in self._get_all_active_files())
             ):
                 now = time.time()
@@ -304,8 +356,8 @@ class CryptonFS(Operations):
         prefix = rel + "/"
         dir_prefix = norm_path + "/"
         with VaultManager._get_vault_lock(self.drive_path), self._lock:
-            stg_dir = self._staging_path(rel, create_parent=False)
-            exists = norm_path in self.virtual_dirs or os.path.isdir(stg_dir) or any(
+            has_stg_dir = self._find_staging_dir(rel) is not None
+            exists = norm_path in self.virtual_dirs or has_stg_dir or any(
                 k.startswith(prefix) for k in self._get_all_active_files()
             )
             if not exists:
@@ -316,11 +368,13 @@ class CryptonFS(Operations):
             if has_children:
                 raise FuseOSError(errno.ENOTEMPTY)
             self.virtual_dirs.discard(norm_path)
-            if os.path.isdir(stg_dir):
-                try:
-                    os.rmdir(stg_dir)
-                except OSError:
-                    shutil.rmtree(stg_dir, ignore_errors=True)
+            for root in self._staging_roots():
+                stg_dir = os.path.join(root, *rel.split("/"))
+                if os.path.isdir(stg_dir):
+                    try:
+                        os.rmdir(stg_dir)
+                    except OSError:
+                        shutil.rmtree(stg_dir, ignore_errors=True)
             VaultManager.delete_path(self.drive_path, self.mvk, rel)
             self.manifest = VaultManager._load_manifest(self.drive_path, self.mvk)
             self._init_virtual_dirs()
@@ -333,15 +387,17 @@ class CryptonFS(Operations):
             raise FuseOSError(errno.EROFS)
         rel = self._clean_path(path)
         with VaultManager._get_vault_lock(self.drive_path), self._lock:
-            stg = self._staging_path(rel, create_parent=False)
-            if rel not in self.manifest and not os.path.isfile(stg):
+            stg = self._find_staging_file(rel)
+            if rel not in self.manifest and not stg:
                 raise FuseOSError(errno.ENOENT)
             self._write_generations[rel] = self._write_generations.get(rel, 0) + 1
-            if os.path.isfile(stg):
-                try:
-                    os.remove(stg)
-                except OSError:
-                    pass
+            for root in self._staging_roots():
+                cand = os.path.join(root, *rel.split("/"))
+                if os.path.isfile(cand):
+                    try:
+                        os.remove(cand)
+                    except OSError:
+                        pass
             VaultManager.delete_path(self.drive_path, self.mvk, rel)
             self.manifest = VaultManager._load_manifest(self.drive_path, self.mvk)
             self._init_virtual_dirs()
@@ -363,18 +419,19 @@ class CryptonFS(Operations):
 
         self._wait_pending_tasks()
         with VaultManager._get_vault_lock(self.drive_path), self._lock:
-            old_stg = self._staging_path(old_rel, create_parent=False)
-            new_stg = self._staging_path(new_rel, create_parent=False)
+            old_stg_file = self._find_staging_file(old_rel)
+            old_stg_dir = self._find_staging_dir(old_rel)
+            new_stg_file = self._find_staging_file(new_rel)
             old_norm = "/" + old_rel
             active = self._get_all_active_files()
             old_prefix = old_rel + "/"
 
             is_dir = (
                 old_norm in self.virtual_dirs
-                or os.path.isdir(old_stg)
+                or old_stg_dir is not None
                 or any(k.startswith(old_prefix) for k in active)
             )
-            is_file = not is_dir and (old_rel in self.manifest or os.path.isfile(old_stg))
+            is_file = not is_dir and (old_rel in self.manifest or old_stg_file is not None)
             if not is_dir and not is_file:
                 raise FuseOSError(errno.ENOENT)
 
@@ -382,26 +439,33 @@ class CryptonFS(Operations):
                 if ("/" + new_rel) in self.virtual_dirs or any(k.startswith(new_rel + "/") for k in active):
                     raise FuseOSError(errno.EISDIR)
                 # POSIX rename atomically replaces an existing destination file
-                if new_rel in self.manifest or os.path.isfile(new_stg):
+                if new_rel in self.manifest or new_stg_file is not None:
                     self._write_generations[new_rel] = self._write_generations.get(new_rel, 0) + 1
                     VaultManager.delete_path(self.drive_path, self.mvk, new_rel)
-                    if os.path.isfile(new_stg):
-                        try:
-                            os.remove(new_stg)
-                        except OSError:
-                            pass
-                if os.path.isfile(old_stg):
-                    os.makedirs(os.path.dirname(new_stg), exist_ok=True)
-                    os.replace(old_stg, new_stg)
+                    for root in self._staging_roots():
+                        cand = os.path.join(root, *new_rel.split("/"))
+                        if os.path.isfile(cand):
+                            try:
+                                os.remove(cand)
+                            except OSError:
+                                pass
+                moved_stg = None
+                for root in self._staging_roots():
+                    old_cand = os.path.join(root, *old_rel.split("/"))
+                    new_cand = os.path.join(root, *new_rel.split("/"))
+                    if os.path.isfile(old_cand):
+                        os.makedirs(os.path.dirname(new_cand), mode=0o700, exist_ok=True)
+                        os.replace(old_cand, new_cand)
+                        moved_stg = new_cand
                 for h in self._open_handles.values():
                     if h.get("path") == old_rel:
                         h["path"] = new_rel
-                        h["staging_path"] = new_stg
+                        h["staging_path"] = moved_stg or self._staging_path(new_rel, create_parent=False)
                 self._write_generations[old_rel] = self._write_generations.get(old_rel, 0) + 1
                 self._write_generations[new_rel] = self._write_generations.get(new_rel, 0) + 1
                 VaultManager.rename_path(self.drive_path, self.mvk, old_rel, new_rel)
             else:
-                if new_rel in self.manifest or os.path.isfile(new_stg):
+                if new_rel in self.manifest or new_stg_file is not None:
                     raise FuseOSError(errno.ENOTDIR)
                 new_prefix = new_rel + "/"
                 new_dir_prefix = "/" + new_rel + "/"
@@ -409,18 +473,21 @@ class CryptonFS(Operations):
                     d.startswith(new_dir_prefix) for d in self.virtual_dirs
                 ):
                     raise FuseOSError(errno.ENOTEMPTY)
-                # Moving/renaming directory tree
-                if os.path.isdir(old_stg):
-                    if os.path.isdir(new_stg) and not os.listdir(new_stg):
-                        os.rmdir(new_stg)
-                    os.makedirs(os.path.dirname(new_stg), exist_ok=True)
-                    os.replace(old_stg, new_stg)
+                # Moving/renaming directory tree across whichever staging root(s) hold it
+                for root in self._staging_roots():
+                    old_d = os.path.join(root, *old_rel.split("/"))
+                    new_d = os.path.join(root, *new_rel.split("/"))
+                    if os.path.isdir(old_d):
+                        if os.path.isdir(new_d) and not os.listdir(new_d):
+                            os.rmdir(new_d)
+                        os.makedirs(os.path.dirname(new_d), mode=0o700, exist_ok=True)
+                        os.replace(old_d, new_d)
                 for h in self._open_handles.values():
                     hp = h.get("path", "")
                     if hp.startswith(old_prefix):
                         mapped = f"{new_rel}/{hp[len(old_prefix):]}"
                         h["path"] = mapped
-                        h["staging_path"] = self._staging_path(mapped, create_parent=False)
+                        h["staging_path"] = self._find_staging_file(mapped) or self._staging_path(mapped, create_parent=False)
                 for k in list(active):
                     if k.startswith(old_prefix):
                         self._write_generations[k] = self._write_generations.get(k, 0) + 1
@@ -437,28 +504,37 @@ class CryptonFS(Operations):
         return 0
 
     # ================= FILE READ / WRITE OPERATIONS =================
+    def _ensure_staging_mode(self, path: str) -> None:
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
     def open(self, path: str, flags):
         acc_mode = flags & os.O_ACCMODE
         wants_write = acc_mode != os.O_RDONLY or bool(flags & (os.O_CREAT | os.O_TRUNC | os.O_APPEND))
         if self.read_only and wants_write:
             raise FuseOSError(errno.EROFS)
         rel = self._clean_path(path)
-        staging_path = self._staging_path(rel, create_parent=False)
 
         with self._lock:
-            exists_staged = os.path.isfile(staging_path)
+            staging_path = self._find_staging_file(rel)
+            exists_staged = staging_path is not None
             exists_manifest = rel in self.manifest
             if not exists_staged and not exists_manifest:
                 if not (flags & os.O_CREAT):
                     raise FuseOSError(errno.ENOENT)
-                staging_path = self._staging_path(rel, create_parent=True)
+                staging_path = self._staging_path(rel, create_parent=True, on_disk=False)
                 open(staging_path, "wb").close()
+                self._ensure_staging_mode(staging_path)
             elif not exists_staged and exists_manifest:
-                staging_path = self._staging_path(rel, create_parent=True)
+                rec = self.manifest[rel]
+                f_size = int(rec.get("size", 0))
+                use_disk = bool(self.ram_limit > 0 and f_size > self.ram_limit)
+                staging_path = self._staging_path(rel, create_parent=True, on_disk=use_disk)
                 if flags & os.O_TRUNC:
                     open(staging_path, "wb").close()
                 else:
-                    rec = self.manifest[rel]
                     file_id = rec["file_id"]
                     enc_rel = rec.get("enc_rel_path", file_id)
                     enc_path = os.path.join(VaultManager.get_data_dir(self.drive_path), enc_rel)
@@ -478,8 +554,9 @@ class CryptonFS(Operations):
                             pass
                     else:
                         open(staging_path, "wb").close()
+                self._ensure_staging_mode(staging_path)
 
-            fd = os.open(staging_path, flags, 0o644)
+            fd = os.open(staging_path, flags, 0o600)
             fh = self._fh_counter
             self._fh_counter += 1
             self._open_handles[fh] = {
@@ -487,6 +564,7 @@ class CryptonFS(Operations):
                 "path": rel,
                 "staging_path": staging_path,
                 "writing": wants_write,
+                "flags": flags,
             }
         return fh
 
@@ -494,10 +572,11 @@ class CryptonFS(Operations):
         if self.read_only:
             raise FuseOSError(errno.EROFS)
         rel = self._clean_path(path)
-        staging_path = self._staging_path(rel, create_parent=True)
+        staging_path = self._staging_path(rel, create_parent=True, on_disk=False)
 
         with self._lock:
-            fd = os.open(staging_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, mode)
+            fd = os.open(staging_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+            self._ensure_staging_mode(staging_path)
             fh = self._fh_counter
             self._fh_counter += 1
             self._open_handles[fh] = {
@@ -505,6 +584,7 @@ class CryptonFS(Operations):
                 "path": rel,
                 "staging_path": staging_path,
                 "writing": True,
+                "flags": os.O_RDWR | os.O_CREAT | os.O_TRUNC,
             }
             parts = rel.split("/")
             for i in range(1, len(parts)):
@@ -520,6 +600,38 @@ class CryptonFS(Operations):
         os.lseek(h_info["fd"], offset, os.SEEK_SET)
         return os.read(h_info["fd"], size)
 
+    def _maybe_spill_to_disk(self, h_info: dict, target_end: int) -> None:
+        """Spill RAM-staged file to USB temp staging once it exceeds ram_limit."""
+        if (
+            self.ram_limit <= 0
+            or target_end <= self.ram_limit
+            or self.disk_staging_dir == self.staging_dir
+        ):
+            return
+        cur_stg = h_info["staging_path"]
+        ram_prefix = os.path.abspath(self.staging_dir) + os.sep
+        if not os.path.abspath(cur_stg).startswith(ram_prefix):
+            return
+        rel = h_info["path"]
+        # Avoid unlinking RAM inode while multiple independent FDs share it
+        if sum(1 for h in self._open_handles.values() if h.get("path") == rel) != 1:
+            return
+        disk_stg = self._staging_path(rel, create_parent=True, on_disk=True)
+        shutil.copy2(cur_stg, disk_stg)
+        self._ensure_staging_mode(disk_stg)
+        new_fd = os.open(disk_stg, os.O_RDWR | os.O_CREAT, 0o600)
+        old_fd = h_info["fd"]
+        h_info["fd"] = new_fd
+        h_info["staging_path"] = disk_stg
+        try:
+            os.close(old_fd)
+        except OSError:
+            pass
+        try:
+            os.remove(cur_stg)
+        except OSError:
+            pass
+
     def write(self, path: str, data: bytes, offset: int, fh: int):
         if self.read_only:
             raise FuseOSError(errno.EROFS)
@@ -528,6 +640,7 @@ class CryptonFS(Operations):
             if not h_info:
                 raise FuseOSError(errno.EBADF)
             h_info["writing"] = True
+            self._maybe_spill_to_disk(h_info, offset + len(data))
             fd = h_info["fd"]
         os.lseek(fd, offset, os.SEEK_SET)
         return os.write(fd, data)
@@ -539,15 +652,17 @@ class CryptonFS(Operations):
             if fh is not None and fh in self._open_handles:
                 h = self._open_handles[fh]
                 h["writing"] = True
+                self._maybe_spill_to_disk(h, length)
                 os.ftruncate(h["fd"], length)
             else:
                 rel = self._clean_path(path)
-                stg = self._staging_path(rel, create_parent=False)
-                if not os.path.isfile(stg):
+                stg = self._find_staging_file(rel)
+                if not stg:
                     if rel not in self.manifest:
                         raise FuseOSError(errno.ENOENT)
-                    stg = self._staging_path(rel, create_parent=True)
                     rec = self.manifest[rel]
+                    use_disk = bool(self.ram_limit > 0 and max(length, int(rec.get("size", 0))) > self.ram_limit)
+                    stg = self._staging_path(rel, create_parent=True, on_disk=use_disk)
                     file_id = rec["file_id"]
                     enc_path = os.path.join(VaultManager.get_data_dir(self.drive_path), rec.get("enc_rel_path", file_id))
                     if not os.path.isfile(enc_path):
@@ -556,6 +671,7 @@ class CryptonFS(Operations):
                         decrypt_file(enc_path, stg, derive_file_key(self.mvk, file_id))
                     else:
                         open(stg, "wb").close()
+                    self._ensure_staging_mode(stg)
                 with open(stg, "r+b") as f:
                     f.truncate(length)
         return 0
@@ -600,7 +716,7 @@ class CryptonFS(Operations):
                         self._async_encrypt_to_usb, rel, staging_path, f_size, f_mtime, gen
                     )
                     self._pending_tasks.add(task)
-                    task.add_done_callback(lambda t: self._pending_tasks.discard(t))
+                    task.add_done_callback(self._discard_pending_task)
                 except RuntimeError:
                     # Executor shutting down during unmount; flush synchronously below
                     task = None
@@ -617,23 +733,21 @@ class CryptonFS(Operations):
         dst_enc = ""
         try:
             sha256 = hashlib.sha256()
-            with open(staging_path, "rb") as f:
-                while chunk := f.read(65536):
-                    sha256.update(chunk)
-            sha_hex = sha256.hexdigest()
-
             file_id = uuid.uuid4().hex
             enc_rel = VaultManager._get_encrypted_rel_path(self.mvk, rel, file_id)
             dst_enc = os.path.join(VaultManager.get_data_dir(self.drive_path), enc_rel)
             os.makedirs(os.path.dirname(dst_enc), exist_ok=True)
             file_key = derive_file_key(self.mvk, file_id)
 
-            encrypt_file(
-                staging_path,
-                dst_enc,
-                file_key,
-                chunk_callback=lambda idx, sz: self.tracker.chunk_done(),
-            )
+            with open(staging_path, "rb", buffering=256 * 1024) as f_in, open(dst_enc, "wb", buffering=256 * 1024) as f_out:
+                h_stream = VaultManager._make_hashing_reader(f_in, sha256)
+                actual_size = encrypt_stream(
+                    h_stream,
+                    f_out,
+                    file_key,
+                    chunk_callback=lambda idx, sz: self.tracker.chunk_done(),
+                )
+            sha_hex = sha256.hexdigest()
 
             with VaultManager._get_vault_lock(self.drive_path), self._lock:
                 if self._write_generations.get(rel) != gen:
@@ -656,7 +770,7 @@ class CryptonFS(Operations):
                     "file_id": file_id,
                     "enc_rel_path": enc_rel,
                     "rel_path": rel,
-                    "size": f_size,
+                    "size": actual_size,
                     "mtime": f_mtime,
                     "sha256": sha_hex,
                     "encrypted_at": time.time(),
@@ -684,61 +798,71 @@ class VaultMountService:
     """Manages background FUSE mount lifecycle."""
 
     _active_fs: Optional[CryptonFS] = None
+    _service_lock = threading.RLock()
 
     @classmethod
     def update_ram_limit(cls, limit_mb: int):
         """Update active filesystem RAM threshold if mounted."""
-        if cls._active_fs:
-            cls._active_fs.update_ram_limit(limit_mb)
+        with cls._service_lock:
+            if cls._active_fs:
+                cls._active_fs.update_ram_limit(limit_mb)
 
     @classmethod
     def get_flush_status(cls) -> dict:
-        if cls._active_fs:
-            return cls._active_fs.get_flush_status()
+        with cls._service_lock:
+            fs = cls._active_fs
+        if fs:
+            return fs.get_flush_status()
         return {"is_flushing": False, "progress_pct": 100.0, "pending_chunks": 0, "active_files": 0}
 
     @classmethod
     def reload_manifest(cls):
         """Refresh active FUSE manifest from disk after GUI mutations."""
-        if cls._active_fs:
-            cls._active_fs.reload_manifest()
+        with cls._service_lock:
+            fs = cls._active_fs
+        if fs:
+            fs.reload_manifest()
 
     @classmethod
     def get_change_token(cls):
         """Return monotonic change token for active FUSE mount, if any."""
-        if cls._active_fs:
-            return (id(cls._active_fs), cls._active_fs._change_seq)
+        with cls._service_lock:
+            fs = cls._active_fs
+        if fs:
+            return (id(fs), fs._change_seq)
         return None
 
     @classmethod
     def get_manifest_snapshot(cls) -> Optional[tuple]:
         """Return (manifest_dict, dirs_set) from active FUSE filesystem if mounted."""
-        if cls._active_fs:
+        with cls._service_lock:
             fs = cls._active_fs
+        if fs:
             with VaultManager._get_vault_lock(fs.drive_path), fs._lock:
                 snap_manifest = dict(fs.manifest)
                 dirs = {fs._clean_path(d) for d in fs.virtual_dirs if fs._clean_path(d)}
-                if os.path.isdir(fs.staging_dir):
-                    for root, dirnames, files in os.walk(fs.staging_dir):
-                        for dname in dirnames:
-                            rel_d = os.path.relpath(os.path.join(root, dname), fs.staging_dir).replace("\\", "/").strip("/")
-                            if rel_d:
-                                dirs.add(rel_d)
-                        for fname in files:
-                            full = os.path.join(root, fname)
-                            rel = os.path.relpath(full, fs.staging_dir).replace("\\", "/").strip("/")
-                            if not rel:
-                                continue
-                            try:
-                                st = os.stat(full)
-                                existing = snap_manifest.get(rel)
-                                if existing is None or st.st_size != existing.get("size") or st.st_mtime > existing.get("mtime", 0) + 0.01:
-                                    snap_manifest[rel] = {"rel_path": rel, "size": st.st_size, "mtime": st.st_mtime}
-                                parts = rel.split("/")
-                                for i in range(1, len(parts)):
-                                    dirs.add("/".join(parts[:i]))
-                            except OSError:
-                                pass
+                for stg_root in fs._staging_roots():
+                    if os.path.isdir(stg_root):
+                        for root, dirnames, files in os.walk(stg_root):
+                            for dname in dirnames:
+                                rel_d = os.path.relpath(os.path.join(root, dname), stg_root).replace("\\", "/").strip("/")
+                                if rel_d:
+                                    dirs.add(rel_d)
+                            for fname in files:
+                                full = os.path.join(root, fname)
+                                rel = os.path.relpath(full, stg_root).replace("\\", "/").strip("/")
+                                if not rel:
+                                    continue
+                                try:
+                                    st = os.stat(full)
+                                    existing = snap_manifest.get(rel)
+                                    if existing is None or st.st_size != existing.get("size") or st.st_mtime > existing.get("mtime", 0) + 0.01:
+                                        snap_manifest[rel] = {"rel_path": rel, "size": st.st_size, "mtime": st.st_mtime}
+                                    parts = rel.split("/")
+                                    for i in range(1, len(parts)):
+                                        dirs.add("/".join(parts[:i]))
+                                except OSError:
+                                    pass
                 return snap_manifest, dirs
         return None
 
@@ -746,6 +870,41 @@ class VaultMountService:
     def get_default_mountpoint(drive_path: str) -> str:
         mount_dir = os.path.join(drive_path, "Vault_Unlocked")
         return mount_dir
+
+    @classmethod
+    def _recover_stale_mount(cls, mountpoint: str, drive_path: str) -> None:
+        """Clean up dead FUSE mountpoints and orphaned RAM staging caches after unclean exits."""
+        needs_unmount = False
+        try:
+            needs_unmount = os.path.ismount(mountpoint)
+            if not needs_unmount and os.path.exists(mountpoint):
+                os.stat(mountpoint)
+        except OSError:
+            needs_unmount = True
+
+        if needs_unmount:
+            for cmd in (
+                ["fusermount3", "-u", mountpoint],
+                ["fusermount3", "-u", "-z", mountpoint],
+                ["fusermount", "-u", mountpoint],
+                ["fusermount", "-u", "-z", mountpoint],
+                ["umount", "-l", mountpoint],
+            ):
+                try:
+                    res = subprocess.run(cmd, capture_output=True, timeout=5)
+                    if res.returncode == 0:
+                        break
+                except (subprocess.SubprocessError, FileNotFoundError):
+                    continue
+
+        # Wipe orphaned staging directory from any previous crashed session
+        if cls._active_fs is None:
+            drive_hash = hashlib.sha256(drive_path.encode()).hexdigest()[:10]
+            stale_shm = f"/dev/shm/crypton_{drive_hash}"
+            stale_tmp = os.path.join(drive_path, ".crypton", "tmp", f"stg_{drive_hash}")
+            for stg in (stale_shm, stale_tmp):
+                if os.path.isdir(stg):
+                    shutil.rmtree(stg, ignore_errors=True)
 
     @classmethod
     def mount(
@@ -761,10 +920,12 @@ class VaultMountService:
         if not mountpoint:
             mountpoint = cls.get_default_mountpoint(drive_path)
 
-        os.makedirs(mountpoint, exist_ok=True)
+        with cls._service_lock:
+            cls._recover_stale_mount(mountpoint, drive_path)
+            os.makedirs(mountpoint, exist_ok=True)
 
-        fs = CryptonFS(drive_path, mvk, read_only=read_only)
-        cls._active_fs = fs
+            fs = CryptonFS(drive_path, mvk, read_only=read_only)
+            cls._active_fs = fs
         mount_error: list[BaseException] = []
 
         def runner():
@@ -794,12 +955,14 @@ class VaultMountService:
 
     @classmethod
     def unmount(cls, mountpoint: str) -> bool:
-        if cls._active_fs:
+        with cls._service_lock:
+            fs = cls._active_fs
+            cls._active_fs = None
+        if fs:
             try:
-                cls._active_fs.cleanup()
+                fs.cleanup()
             except Exception as e:
                 print(f"[Crypton FUSE Cleanup Error] {e}", file=sys.stderr)
-            cls._active_fs = None
 
         if not mountpoint or not os.path.exists(mountpoint):
             return True

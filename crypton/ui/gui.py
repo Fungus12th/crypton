@@ -1,3 +1,6 @@
+from __future__ import annotations
+
+import io
 import os
 import sys
 import time
@@ -8,18 +11,27 @@ import threading
 import subprocess
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog
+from typing import Optional
 import customtkinter as ctk
 
-from crypton.core.vault import VaultManager, InvalidPasswordError, VaultError
+from crypton import __version__
+from crypton.core.vault import VaultManager, InvalidPasswordError, VaultError, format_size
 from crypton.core.header import VaultHeader
 from crypton.sync.gdrive import GDriveSync, GDriveAuth, GDriveAuthError, GDriveSyncError
-from crypton.ui.explorer import (
-    WindowsExplorerFrame,
-    VaultEntry,
-    infer_file_meta,
-    format_size,
-    is_valid_entry_name,
-)
+
+KDF_PRESETS = {
+    "Standard (64 MB • Balanced)": (65536, 3),
+    "High Security (128 MB • Stronger)": (131072, 4),
+    "Paranoia KDF (256 MB • Maximum)": (262144, 5),
+}
+
+AUTO_LOCK_CHOICES = [
+    "Off",
+    "5 minutes",
+    "10 minutes",
+    "15 minutes",
+    "30 minutes",
+]
 
 if sys.platform == "win32":
     from crypton.core.windows_mount import (
@@ -149,9 +161,9 @@ def get_vault_logo_image(size=(58, 58)):
 class CryptonApp(ctk.CTk):
     def __init__(self, initial_dir: str = "."):
         super().__init__()
-        self.title("Crypton - Secure USB Vault")
-        self.geometry("560x450")
-        self.minsize(520, 420)
+        self.title(f"Crypton v{__version__} - Secure USB Vault")
+        self.geometry("560x510")
+        self.minsize(520, 470)
         self.configure(fg_color=THEME["bg"])
         try:
             self.attributes("-alpha", 0.94)
@@ -165,10 +177,22 @@ class CryptonApp(ctk.CTk):
         self.mountpoint = None
         self.read_only = False
         self._poll_job = None
+        self._idle_check_job: Optional[str] = None
+        self._last_activity_ts: float = time.monotonic()
+        self._auto_lock_minutes: int = 0
+        self._active_transfers: int = 0
         self._preview_dir: Optional[str] = None
-        self.explorer: Optional[WindowsExplorerFrame] = None
+        self._use_explorer_ui: bool = (sys.platform == "win32")
+        self.explorer = None
         self._explorer_busy = False
+        self._closing = False
+        self._opening_paths: set = set()
+        self._last_flush_badge_state = None
         self.gdrive_auth = GDriveAuth(drive_path=self.drive_path)
+        self._refresh_auto_lock_setting()
+
+        for seq in ("<Any-KeyPress>", "<Any-ButtonPress>", "<Motion>"):
+            self.bind_all(seq, self._record_activity, add="+")
 
         if sys.platform == "win32" and hasattr(VaultMountService, "set_limit_callback"):
             VaultMountService.set_limit_callback(self._on_webdav_limit_exceeded)
@@ -232,6 +256,43 @@ class CryptonApp(ctk.CTk):
         except Exception:
             self.geometry(f"{width}x{height}")
 
+    def _record_activity(self, _event=None) -> None:
+        self._last_activity_ts = time.monotonic()
+
+    def _refresh_auto_lock_setting(self) -> None:
+        try:
+            settings = VaultManager.get_settings(self.drive_path)
+            self._auto_lock_minutes = max(0, int(settings.get("auto_lock_minutes", 0)))
+        except Exception:
+            self._auto_lock_minutes = 0
+
+    def update_auto_lock(self, minutes: int) -> None:
+        self._auto_lock_minutes = max(0, int(minutes))
+        self._last_activity_ts = time.monotonic()
+        if self.mvk is not None:
+            self._schedule_idle_check()
+
+    def _schedule_idle_check(self) -> None:
+        if self._idle_check_job:
+            try:
+                self.after_cancel(self._idle_check_job)
+            except Exception:
+                pass
+            self._idle_check_job = None
+        if self.mvk is not None and self._auto_lock_minutes > 0:
+            self._idle_check_job = self.after(5000, self._check_idle_timeout)
+
+    def _check_idle_timeout(self) -> None:
+        self._idle_check_job = None
+        if self.mvk is None or self._auto_lock_minutes <= 0:
+            return
+        idle_secs = time.monotonic() - self._last_activity_ts
+        flushing = bool(VaultMountService.get_flush_status().get("is_flushing", False))
+        if idle_secs >= self._auto_lock_minutes * 60 and self._active_transfers == 0 and not flushing:
+            self.handle_lock(auto_locked=True)
+            return
+        self._schedule_idle_check()
+
     def change_drive(self):
         new_path = filedialog.askdirectory(
             title="Select USB Drive or Directory",
@@ -243,10 +304,18 @@ class CryptonApp(ctk.CTk):
                 return
             self.drive_path = os.path.abspath(new_path)
             self.gdrive_auth = GDriveAuth(drive_path=self.drive_path)
+            self._refresh_auto_lock_setting()
             self.lbl_path.configure(text=f"Drive: {self.drive_path}")
             self.refresh_state()
 
     def refresh_state(self):
+        if self._poll_job:
+            try:
+                self.after_cancel(self._poll_job)
+            except Exception:
+                pass
+            self._poll_job = None
+
         # Tear down active explorer frame if returning to locked/init views
         if self.explorer is not None:
             try:
@@ -267,8 +336,8 @@ class CryptonApp(ctk.CTk):
                 self.attributes("-alpha", 0.94)
             except Exception:
                 pass
-            self.minsize(520, 420)
-            self._apply_window_geometry(560, 450)
+            self.minsize(520, 470)
+            self._apply_window_geometry(560, 510)
             if not self.top_frame.winfo_manager():
                 self.top_frame.pack(fill="x", padx=15, pady=10)
             if not self.content_container.winfo_manager():
@@ -328,6 +397,29 @@ class CryptonApp(ctk.CTk):
         )
         self.init_confirm.pack(pady=6)
 
+        preset_row = ctk.CTkFrame(self.content_container, fg_color="transparent")
+        preset_row.pack(pady=(4, 2))
+        ctk.CTkLabel(
+            preset_row,
+            text="KDF Strength:",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=THEME["text_dark"],
+        ).pack(side="left", padx=(0, 8))
+        self.combo_kdf_preset = ctk.CTkOptionMenu(
+            preset_row,
+            values=list(KDF_PRESETS.keys()),
+            width=225,
+            height=30,
+            fg_color=THEME["entry_bg"],
+            button_color=THEME["secondary"],
+            button_hover_color=THEME["secondary_hover"],
+            text_color=THEME["text_dark"],
+            dropdown_fg_color=THEME["card_bg"],
+            dropdown_text_color=THEME["text_dark"],
+        )
+        self.combo_kdf_preset.set("Standard (64 MB • Balanced)")
+        self.combo_kdf_preset.pack(side="left")
+
         self.lbl_init_status = ctk.CTkLabel(
             self.content_container, text="", font=ctk.CTkFont(size=12)
         )
@@ -371,22 +463,37 @@ class CryptonApp(ctk.CTk):
             messagebox.showerror("Error", "Passwords do not match.")
             return
 
+        preset_label = self.combo_kdf_preset.get() if hasattr(self, "combo_kdf_preset") else "Standard (64 MB • Balanced)"
+        mem_kb, time_cost = KDF_PRESETS.get(preset_label, (65536, 3))
+
         self.btn_init.configure(state="disabled")
-        self.lbl_init_status.configure(text="Deriving Argon2id keys...", text_color=THEME["text_muted"])
+        self.lbl_init_status.configure(text=f"Deriving Argon2id keys ({mem_kb // 1024} MB)...", text_color=THEME["text_muted"])
 
         def worker():
             try:
-                VaultManager.init_vault(self.drive_path, pwd)
-                self.after(0, lambda: (
-                    messagebox.showinfo("Success", "Crypton Vault successfully initialized!"),
-                    self.refresh_state(),
-                ))
+                VaultManager.init_vault(self.drive_path, pwd, time_cost=time_cost, memory_cost=mem_kb)
+                settings = VaultManager.get_settings(self.drive_path)
+                settings["argon2_memory_kb"] = mem_kb
+                settings["argon2_time_cost"] = time_cost
+                VaultManager.save_settings(self.drive_path, settings)
+                def _ok():
+                    if not self.winfo_exists():
+                        return
+                    messagebox.showinfo("Success", "Crypton Vault successfully initialized!")
+                    self.refresh_state()
+
+                self.after(0, _ok)
             except Exception as e:
-                self.after(0, lambda err=e: (
-                    self.btn_init.configure(state="normal"),
-                    self.lbl_init_status.configure(text=f"Error: {err}", text_color=THEME["danger"]),
-                    messagebox.showerror("Initialization Failed", str(err)),
-                ))
+                def _err(err=e):
+                    if not self.winfo_exists():
+                        return
+                    if hasattr(self, "btn_init") and self.btn_init.winfo_exists():
+                        self.btn_init.configure(state="normal")
+                    if hasattr(self, "lbl_init_status") and self.lbl_init_status.winfo_exists():
+                        self.lbl_init_status.configure(text=f"Error: {err}", text_color=THEME["danger"])
+                    messagebox.showerror("Initialization Failed", str(err))
+
+                self.after(0, _err)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -509,17 +616,211 @@ class CryptonApp(ctk.CTk):
         # Note: Do not auto-open file manager on unlock per user preference
 
     def on_unlock_bad_password(self):
-        self.btn_unlock.configure(state="normal")
-        self.lbl_unlock_status.configure(text="Incorrect password. Access denied.", text_color=THEME["danger"])
+        if not self.winfo_exists():
+            return
+        if hasattr(self, "btn_unlock") and self.btn_unlock.winfo_exists():
+            self.btn_unlock.configure(state="normal")
+        if hasattr(self, "lbl_unlock_status") and self.lbl_unlock_status.winfo_exists():
+            self.lbl_unlock_status.configure(text="Incorrect password. Access denied.", text_color=THEME["danger"])
         messagebox.showerror("Access Denied", "Incorrect master password.")
 
     def on_unlock_error(self, err_msg):
-        self.btn_unlock.configure(state="normal")
-        self.lbl_unlock_status.configure(text=f"Error: {err_msg}", text_color=THEME["danger"])
+        if not self.winfo_exists():
+            return
+        if hasattr(self, "btn_unlock") and self.btn_unlock.winfo_exists():
+            self.btn_unlock.configure(state="normal")
+        if hasattr(self, "lbl_unlock_status") and self.lbl_unlock_status.winfo_exists():
+            self.lbl_unlock_status.configure(text=f"Error: {err_msg}", text_color=THEME["danger"])
         messagebox.showerror("Unlock Failed", err_msg)
 
-    # ================= VIEW 3: VAULT UNLOCKED (WINDOWS EXPLORER GUI) =================
+    # ================= VIEW 3: VAULT UNLOCKED =================
     def render_unlocked_view(self):
+        if self._use_explorer_ui:
+            self._render_windows_explorer_view()
+        else:
+            self._render_dashboard_unlocked_view()
+        self._last_activity_ts = time.monotonic()
+        self._schedule_idle_check()
+
+    def _render_dashboard_unlocked_view(self):
+        """Native v1.1.0 Grass-Green Dashboard for Linux (no artificial file manager needed over FUSE)."""
+        self.configure(fg_color=THEME["bg"])
+        try:
+            self.attributes("-alpha", 0.94)
+        except Exception:
+            pass
+        self.minsize(520, 500)
+        self._apply_window_geometry(560, 545)
+        if not self.top_frame.winfo_manager():
+            self.top_frame.pack(fill="x", padx=15, pady=10)
+        if not self.content_container.winfo_manager():
+            self.content_container.pack(fill="both", expand=True, padx=15, pady=(0, 15))
+
+        logo = get_vault_logo_image((52, 52))
+        if logo:
+            ctk.CTkLabel(self.content_container, image=logo, text="").pack(pady=(12, 2))
+
+        ctk.CTkLabel(
+            self.content_container,
+            text="● Vault Unlocked & Active",
+            font=ctk.CTkFont(size=20, weight="bold"),
+            text_color=THEME["status_green"],
+        ).pack(pady=(0 if logo else 18, 2))
+
+        if getattr(self, "read_only", False):
+            ctk.CTkLabel(
+                self.content_container,
+                text="🛡️ READ-ONLY MODE ACTIVE (PARANOIA PROTECTION)",
+                font=ctk.CTkFont(size=11, weight="bold"),
+                fg_color="#D97706",
+                text_color="#FFFFFF",
+                corner_radius=6,
+                height=24,
+                width=320,
+            ).pack(pady=(2, 4))
+
+        ctk.CTkLabel(
+            self.content_container,
+            text=f"Mounted: {self.mountpoint}",
+            font=ctk.CTkFont(size=12),
+            text_color=THEME["text_muted"],
+        ).pack(pady=(0, 4))
+
+        # Real-time Write-Back Flush Progress & Safe-to-Unplug Telemetry
+        self.flush_frame = ctk.CTkFrame(self.content_container, fg_color="transparent")
+        self.flush_frame.pack(fill="x", padx=40, pady=(2, 6))
+
+        self.lbl_flush_status = ctk.CTkLabel(
+            self.flush_frame,
+            text="✔ All Data Flushed to USB — Safe to Lock / Unplug",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=THEME["status_green"],
+        )
+        self.lbl_flush_status.pack(pady=(0, 2))
+
+        self.progress_flush = ctk.CTkProgressBar(
+            self.flush_frame,
+            width=260,
+            height=8,
+            fg_color=THEME["entry_bg"],
+            progress_color=THEME["status_green"],
+        )
+        self.progress_flush.set(1.0)
+        self.progress_flush.pack(pady=(0, 2))
+
+        self._start_flush_polling()
+
+        ctk.CTkLabel(
+            self.content_container,
+            text="Use your file manager to drag & drop, view, or edit files.\nEverything is encrypted transparently on the fly.",
+            font=ctk.CTkFont(size=11),
+            text_color=THEME["text_muted"],
+            justify="center",
+        ).pack(pady=(0, 8))
+
+        ctk.CTkButton(
+            self.content_container,
+            text="Open in File Manager",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            fg_color=THEME["primary"],
+            hover_color=THEME["primary_hover"],
+            text_color="#FFFFFF",
+            height=38,
+            width=260,
+            command=self.open_file_manager,
+        ).pack(pady=3)
+
+        self.btn_lock = ctk.CTkButton(
+            self.content_container,
+            text="Lock & Safely Close",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            fg_color=THEME["danger"],
+            hover_color=THEME["danger_hover"],
+            text_color="#FFFFFF",
+            height=38,
+            width=260,
+            command=self.handle_lock,
+        )
+        self.btn_lock.pack(pady=3)
+
+        ctk.CTkButton(
+            self.content_container,
+            text="Sync with Google Drive (Optional)",
+            font=ctk.CTkFont(size=12),
+            fg_color=THEME["cloud"],
+            hover_color=THEME["cloud_hover"],
+            text_color="#FFFFFF",
+            height=32,
+            width=260,
+            command=self.handle_gdrive_sync,
+        ).pack(pady=(6, 4))
+
+        tools_row = ctk.CTkFrame(self.content_container, fg_color="transparent")
+        tools_row.pack(pady=(2, 6))
+        for label, cb, disabled in (
+            ("Dev Settings", self.open_dev_settings, False),
+            ("Verify Vault", self._explorer_verify_vault, False),
+            ("Change Password", self._open_change_password_dialog, bool(getattr(self, "read_only", False))),
+        ):
+            ctk.CTkButton(
+                tools_row,
+                text=label,
+                font=ctk.CTkFont(size=11),
+                fg_color=THEME["secondary"],
+                hover_color=THEME["secondary_hover"],
+                text_color="#FFFFFF",
+                height=26,
+                width=112 if "Password" in label else 92,
+                state="disabled" if disabled else "normal",
+                command=cb,
+            ).pack(side="left", padx=4)
+
+    def _start_flush_polling(self):
+        if self._poll_job:
+            try:
+                self.after_cancel(self._poll_job)
+            except Exception:
+                pass
+            self._poll_job = None
+        self._poll_flush_status()
+
+    def _poll_flush_status(self):
+        if self.mvk is None or self._use_explorer_ui or self._closing:
+            return
+        try:
+            status = VaultMountService.get_flush_status()
+            if status.get("is_flushing", False):
+                pct = status.get("progress_pct", 0.0)
+                pending = status.get("pending_chunks", 0)
+                badge_state = ("flushing", int(pct), pending)
+                if badge_state != self._last_flush_badge_state:
+                    self._last_flush_badge_state = badge_state
+                    if hasattr(self, "progress_flush") and self.progress_flush.winfo_exists():
+                        self.progress_flush.configure(progress_color=THEME["danger"])
+                        self.progress_flush.set(pct / 100.0)
+                    if hasattr(self, "lbl_flush_status") and self.lbl_flush_status.winfo_exists():
+                        self.lbl_flush_status.configure(
+                            text=f"⚡ Syncing to USB: {pct:.0f}% ({pending} chunks left) — DO NOT UNPLUG",
+                            text_color=THEME["danger"],
+                        )
+            else:
+                if self._last_flush_badge_state != ("idle",):
+                    self._last_flush_badge_state = ("idle",)
+                    if hasattr(self, "progress_flush") and self.progress_flush.winfo_exists():
+                        self.progress_flush.configure(progress_color=THEME["status_green"])
+                        self.progress_flush.set(1.0)
+                    if hasattr(self, "lbl_flush_status") and self.lbl_flush_status.winfo_exists():
+                        self.lbl_flush_status.configure(
+                            text="✔ All Data Flushed to USB — Safe to Lock / Unplug",
+                            text_color=THEME["status_green"],
+                        )
+        except Exception:
+            pass
+        self._poll_job = self.after(350, self._poll_flush_status)
+
+    def _render_windows_explorer_view(self):
+        from crypton.ui.explorer import WindowsExplorerFrame
+
         # Switch out of green login card into full Windows File Explorer layout
         self.top_frame.pack_forget()
         self.content_container.pack_forget()
@@ -547,10 +848,13 @@ class CryptonApp(ctk.CTk):
             get_flush_status_cb=VaultMountService.get_flush_status,
             get_change_token_cb=self._explorer_change_token,
             on_open_file=self._explorer_open_file,
+            on_preview_file=self._explorer_preview_file,
             on_import_files=self._explorer_import_files,
             on_import_folder=self._explorer_import_folder,
             on_export_entries=self._explorer_export_entries,
             on_new_folder=self._explorer_new_folder,
+            on_copy_entries=self._explorer_copy_entries,
+            on_move_entries=self._explorer_move_entries,
             on_rename_entry=self._explorer_rename,
             on_delete_entries=self._explorer_delete,
             on_lock_vault=self.handle_lock,
@@ -559,6 +863,7 @@ class CryptonApp(ctk.CTk):
             on_open_os_explorer=self.open_file_manager if self.mountpoint else None,
             on_change_password=self._open_change_password_dialog,
             on_dev_settings=self.open_dev_settings,
+            app_version=__version__,
         )
         self.explorer.pack(fill="both", expand=True)
 
@@ -597,6 +902,8 @@ class CryptonApp(ctk.CTk):
     def _explorer_list_entries(self, rel_dir: str):
         if self.mvk is None:
             return []
+        from crypton.ui.explorer import VaultEntry, infer_file_meta
+
         manifest, all_dirs = self._get_live_manifest_and_dirs()
         prefix = (rel_dir.strip("/") + "/") if rel_dir.strip("/") else ""
         subdirs = {}
@@ -656,6 +963,10 @@ class CryptonApp(ctk.CTk):
         if not self._preview_dir or not os.path.isdir(self._preview_dir):
             base = "/dev/shm" if (sys.platform != "win32" and os.path.isdir("/dev/shm")) else tempfile.gettempdir()
             self._preview_dir = tempfile.mkdtemp(prefix=f"crypton_preview_{uuid.uuid4().hex[:6]}_", dir=base)
+            try:
+                os.chmod(self._preview_dir, 0o700)
+            except OSError:
+                pass
         return self._preview_dir
 
     def _cleanup_preview_dir(self) -> None:
@@ -676,6 +987,16 @@ class CryptonApp(ctk.CTk):
 
     def _explorer_open_file(self, entry: VaultEntry) -> None:
         if self.mvk is None or entry.is_dir:
+            return
+        if entry.rel_path in self._opening_paths:
+            return
+        from crypton.ui.explorer import PREVIEW_IMAGE_EXTS, is_previewable_filename
+
+        # In Read-Only Paranoia Mode, preview supported text/image files strictly in volatile RAM
+        _, ext = os.path.splitext(entry.name.lower())
+        ram_cap = (32 * 1024 * 1024) if ext in PREVIEW_IMAGE_EXTS else (2 * 1024 * 1024)
+        if self.read_only and is_previewable_filename(entry.name) and entry.size <= ram_cap:
+            self._explorer_preview_file(entry)
             return
 
         # Linux FUSE streams natively without temp files
@@ -702,15 +1023,28 @@ class CryptonApp(ctk.CTk):
                     except Exception:
                         pass
 
-        # Bypass Windows WebDAV limit via direct chunk decryption into tracked volatile preview folder
+        # In Read-Only Paranoia Mode on Windows, never extract plaintext silently to %TEMP% disk
+        if self.read_only:
+            messagebox.showinfo(
+                "Paranoia Mode (Zero Disk Footprint)",
+                f"Opening '{entry.name}' ({format_size(entry.size)}) outside Explorer would require a temporary file on host disk.\n\n"
+                "To keep zero host footprint in Paranoia Mode, use RAM Preview (supported images/text) or Export to a trusted path.",
+            )
+            return
+
+        # Bypass Windows WebDAV limit via direct chunk decryption in a worker thread
+        self._opening_paths.add(entry.rel_path)
         if self.explorer:
             self.explorer.set_transfer_status(f"Decrypting '{entry.name}' ({format_size(entry.size)})...")
+
+        mvk_local = self.mvk
+        drive_local = self.drive_path
 
         def _worker():
             try:
                 pdir = self._ensure_preview_dir()
                 out_path = os.path.join(pdir, f"{uuid.uuid4().hex[:6]}_{entry.name}")
-                VaultManager.extract_file(self.drive_path, self.mvk, entry.rel_path, out_path)
+                VaultManager.extract_file(drive_local, mvk_local, entry.rel_path, out_path)
                 self.after(0, lambda p=out_path: (
                     self.explorer.set_transfer_status(None) if self.explorer else None,
                     self._launch_local_file(p),
@@ -719,6 +1053,88 @@ class CryptonApp(ctk.CTk):
                 self.after(0, lambda err=e: (
                     self.explorer.set_transfer_status(None) if self.explorer else None,
                     messagebox.showerror("Open Failed", f"Failed to decrypt '{entry.name}': {err}"),
+                ))
+            finally:
+                self.after(0, lambda rp=entry.rel_path: self._opening_paths.discard(rp))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _explorer_preview_file(self, entry: VaultEntry) -> None:
+        """Decrypt a supported image or text file directly in volatile RAM with zero disk footprint."""
+        if self.mvk is None or entry.is_dir:
+            return
+        from crypton.ui.explorer import PREVIEW_IMAGE_EXTS, is_previewable_filename
+
+        if not is_previewable_filename(entry.name):
+            messagebox.showinfo(
+                "In-RAM Preview",
+                f"In-RAM preview supports images and text/code files.\nUse Open or Export for '{entry.name}'.",
+            )
+            return
+
+        _, ext = os.path.splitext(entry.name.lower())
+        is_image = ext in PREVIEW_IMAGE_EXTS
+        max_bytes = (32 * 1024 * 1024) if is_image else (2 * 1024 * 1024)
+        if entry.size > max_bytes:
+            messagebox.showwarning(
+                "Preview Limit",
+                f"'{entry.name}' ({format_size(entry.size)}) exceeds the {max_bytes // (1024 * 1024)} MB in-RAM preview limit.\n"
+                "Please use Open or Export instead.",
+            )
+            return
+
+        if self.explorer:
+            self.explorer.set_transfer_status(f"Decrypting '{entry.name}' in RAM...")
+        mvk_local = self.mvk
+
+        def _worker():
+            try:
+                payload = VaultManager.read_file_bytes(self.drive_path, mvk_local, entry.rel_path, max_bytes=max_bytes)
+                self.after(0, lambda data=payload: (
+                    self.explorer.set_transfer_status(None) if self.explorer else None,
+                    InRamPreviewDialog(
+                        self,
+                        entry=entry,
+                        payload=data,
+                        is_image=is_image,
+                        on_open_external=(None if self.read_only else lambda e=entry: self._explorer_open_external_fallback(e)),
+                    ),
+                ))
+            except Exception as e:
+                self.after(0, lambda err=e: (
+                    self.explorer.set_transfer_status(None) if self.explorer else None,
+                    messagebox.showerror("Preview Failed", f"Could not preview '{entry.name}': {err}"),
+                ))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _explorer_open_external_fallback(self, entry: VaultEntry) -> None:
+        if self.mvk is None or self.read_only:
+            return
+        if sys.platform != "win32" and self.mountpoint:
+            fuse_file = os.path.join(self.mountpoint, *entry.rel_path.split("/"))
+            if os.path.isfile(fuse_file):
+                self._launch_local_file(fuse_file)
+                return
+
+        if self.explorer:
+            self.explorer.set_transfer_status(f"Preparing '{entry.name}'...")
+        mvk_local = self.mvk
+        drive_local = self.drive_path
+
+        def _worker():
+            try:
+                pdir = self._ensure_preview_dir()
+                out_path = os.path.join(pdir, f"{uuid.uuid4().hex[:6]}_{entry.name}")
+                VaultManager.extract_file(drive_local, mvk_local, entry.rel_path, out_path)
+                self.after(0, lambda p=out_path: (
+                    self.explorer.set_transfer_status(None) if self.explorer else None,
+                    self._launch_local_file(p),
+                ))
+            except Exception as e:
+                self.after(0, lambda err=e: (
+                    self.explorer.set_transfer_status(None) if self.explorer else None,
+                    messagebox.showerror("Open Failed", f"Failed to open '{entry.name}': {err}"),
                 ))
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -731,13 +1147,18 @@ class CryptonApp(ctk.CTk):
             return
 
         total = len(files)
+        cancel_ev = threading.Event()
+        self._active_transfers += 1
+        mvk_local = self.mvk
         if self.explorer:
-            self.explorer.set_transfer_status(f"Importing 0/{total} file(s)...")
+            self.explorer.set_transfer_status(f"Importing 0/{total} file(s)...", cancel_cb=cancel_ev.set)
 
         def _worker():
             errors = []
             try:
                 for idx, src in enumerate(files, start=1):
+                    if cancel_ev.is_set() or self.mvk is None:
+                        break
                     fname = os.path.basename(src)
                     rel = f"{target_dir.strip('/')}/{fname}".strip("/") if target_dir.strip("/") else fname
                     last_ui = [0.0]
@@ -749,32 +1170,44 @@ class CryptonApp(ctk.CTk):
                         ref[0] = now
                         pct = int((done_b / total_b) * 100) if total_b > 0 else 100
                         self.after(0, lambda p=pct, ii=i, nn=n: (
-                            self.explorer.set_transfer_status(f"Encrypting {ii}/{total}: {nn} ({p}%)") if self.explorer else None
+                            self.explorer.set_transfer_status(
+                                f"Encrypting {ii}/{total}: {nn} ({p}%)",
+                                cancel_cb=cancel_ev.set,
+                            ) if self.explorer else None
                         ))
 
                     self.after(0, lambda i=idx, n=fname: (
-                        self.explorer.set_transfer_status(f"Encrypting {i}/{total}: {n} (0%)") if self.explorer else None
+                        self.explorer.set_transfer_status(
+                            f"Encrypting {i}/{total}: {n} (0%)",
+                            cancel_cb=cancel_ev.set,
+                        ) if self.explorer else None
                     ))
                     try:
                         VaultManager.add_file(
                             self.drive_path,
-                            self.mvk,
+                            mvk_local,
                             src,
                             vault_rel_path=rel,
                             progress_callback=_on_prog,
+                            cancel_event=cancel_ev,
                         )
                         if hasattr(VaultMountService, "reload_manifest"):
                             VaultMountService.reload_manifest()
                         self.after(0, lambda: self.explorer.refresh_view() if self.explorer else None)
                     except Exception as e:
+                        if cancel_ev.is_set():
+                            break
                         errors.append(f"{fname}: {e}")
             finally:
                 def _done():
+                    self._active_transfers = max(0, self._active_transfers - 1)
                     if self.explorer:
                         self.explorer.set_transfer_status(None)
                         self.explorer.refresh_view()
                     if errors:
                         messagebox.showwarning("Import Warnings", "\n".join(errors[:5]))
+                    elif cancel_ev.is_set():
+                        messagebox.showinfo("Import Cancelled", "File import stopped cleanly.")
                 self.after(0, _done)
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -786,12 +1219,18 @@ class CryptonApp(ctk.CTk):
         if not folder:
             return
 
+        cancel_ev = threading.Event()
+        self._active_transfers += 1
+        mvk_local = self.mvk
         if self.explorer:
-            self.explorer.set_transfer_status(f"Scanning '{os.path.basename(folder)}'...")
+            self.explorer.set_transfer_status(f"Scanning '{os.path.basename(folder)}'...", cancel_cb=cancel_ev.set)
 
         def _prog(idx, total, rel, _bp, _tb):
             self.after(0, lambda i=idx, t=total, r=rel: (
-                self.explorer.set_transfer_status(f"Encrypting {i}/{t}: {os.path.basename(r)}") if self.explorer else None
+                self.explorer.set_transfer_status(
+                    f"Encrypting {i}/{t}: {os.path.basename(r)}",
+                    cancel_cb=cancel_ev.set,
+                ) if self.explorer else None
             ))
 
         def _worker():
@@ -799,10 +1238,11 @@ class CryptonApp(ctk.CTk):
             try:
                 VaultManager.add_folder(
                     self.drive_path,
-                    self.mvk,
+                    mvk_local,
                     folder,
                     vault_base_rel=target_dir.strip("/") or None,
                     progress_callback=_prog,
+                    cancel_event=cancel_ev,
                 )
                 if hasattr(VaultMountService, "reload_manifest"):
                     VaultMountService.reload_manifest()
@@ -810,11 +1250,14 @@ class CryptonApp(ctk.CTk):
                 err_msg = str(e)
             finally:
                 def _done():
+                    self._active_transfers = max(0, self._active_transfers - 1)
                     if self.explorer:
                         self.explorer.set_transfer_status(None)
                         self.explorer.refresh_view()
                     if err_msg:
                         messagebox.showerror("Import Failed", err_msg)
+                    elif cancel_ev.is_set():
+                        messagebox.showinfo("Import Cancelled", "Folder import stopped cleanly; completed files were saved.")
                 self.after(0, _done)
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -826,32 +1269,163 @@ class CryptonApp(ctk.CTk):
         if not dest:
             return
 
+        cancel_ev = threading.Event()
+        self._active_transfers += 1
+        mvk_local = self.mvk
         if self.explorer:
-            self.explorer.set_transfer_status(f"Exporting {len(entries)} item(s)...")
+            self.explorer.set_transfer_status(f"Exporting {len(entries)} item(s)...", cancel_cb=cancel_ev.set)
 
         def _worker():
             exported_total = 0
             errors = []
             try:
                 for item in entries:
+                    if cancel_ev.is_set():
+                        break
                     try:
                         if item.is_dir:
-                            cnt, _missing = VaultManager.extract_path(self.drive_path, self.mvk, item.rel_path, dest)
+                            cnt, _missing = VaultManager.extract_path(
+                                self.drive_path,
+                                mvk_local,
+                                item.rel_path,
+                                dest,
+                                progress_callback=lambda idx, tot, rel: self.after(
+                                    0,
+                                    lambda i=idx, t=tot, r=rel: (
+                                        self.explorer.set_transfer_status(
+                                            f"Exporting {i}/{t}: {os.path.basename(r)}",
+                                            cancel_cb=cancel_ev.set,
+                                        ) if self.explorer else None
+                                    ),
+                                ),
+                                cancel_event=cancel_ev,
+                            )
                             exported_total += cnt
                         else:
                             out_file = os.path.join(dest, item.name)
-                            VaultManager.extract_file(self.drive_path, self.mvk, item.rel_path, out_file)
+                            VaultManager.extract_file(self.drive_path, mvk_local, item.rel_path, out_file)
                             exported_total += 1
                     except Exception as e:
                         errors.append(f"{item.name}: {e}")
             finally:
                 def _done():
+                    self._active_transfers = max(0, self._active_transfers - 1)
                     if self.explorer:
                         self.explorer.set_transfer_status(None)
                     if errors:
                         messagebox.showerror("Export Partial Failure", "\n".join(errors[:5]))
+                    elif cancel_ev.is_set():
+                        messagebox.showinfo("Export Cancelled", f"Stopped after exporting {exported_total} file(s).")
                     else:
                         messagebox.showinfo("Export Complete", f"Safely exported {exported_total} file(s) to:\n{dest}")
+                self.after(0, _done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @staticmethod
+    def _unique_copy_rel_path(dest_dir: str, name: str, existing_names: set, is_dir: bool) -> str:
+        """Generate Explorer-style non-colliding copy target path (e.g. 'file - Copy.txt')."""
+        base_name = name
+        if base_name not in existing_names:
+            existing_names.add(base_name)
+            return f"{dest_dir}/{base_name}".strip("/") if dest_dir else base_name
+        stem, ext = ("", "") if is_dir else os.path.splitext(name)
+        root_name = name if is_dir else stem
+        candidate = f"{root_name} - Copy{ext}"
+        n = 2
+        while candidate in existing_names:
+            candidate = f"{root_name} - Copy ({n}){ext}"
+            n += 1
+        existing_names.add(candidate)
+        return f"{dest_dir}/{candidate}".strip("/") if dest_dir else candidate
+
+    def _explorer_copy_entries(self, entries, target_dir: str) -> None:
+        if self.read_only or self.mvk is None or not entries:
+            return
+        dest_dir = target_dir.strip("/")
+        mvk_local = self.mvk
+        drive_local = self.drive_path
+        self._active_transfers += 1
+        if self.explorer:
+            self.explorer.set_transfer_status(f"Copying {len(entries)} item(s)...")
+
+        def _worker():
+            copied_any = False
+            errors = []
+            try:
+                manifest, all_dirs = self._get_live_manifest_and_dirs()
+                dest_prefix = f"{dest_dir}/" if dest_dir else ""
+                occupied = set()
+                for k in manifest.keys():
+                    if k.startswith(dest_prefix):
+                        occupied.add(k[len(dest_prefix):].split("/")[0])
+                for d in all_dirs:
+                    if d.startswith(dest_prefix):
+                        rem = d[len(dest_prefix):]
+                        if rem:
+                            occupied.add(rem.split("/")[0])
+
+                for entry in entries:
+                    src_rel = entry.rel_path.strip("/")
+                    name = os.path.basename(src_rel)
+                    new_rel = self._unique_copy_rel_path(dest_dir, name, occupied, is_dir=entry.is_dir)
+                    try:
+                        if VaultManager.copy_path(drive_local, mvk_local, src_rel, new_rel) > 0:
+                            copied_any = True
+                    except Exception as e:
+                        errors.append(f"{entry.name}: {e}")
+
+                if copied_any and hasattr(VaultMountService, "reload_manifest"):
+                    VaultMountService.reload_manifest()
+            except Exception as e:
+                errors.append(str(e))
+            finally:
+                def _done():
+                    self._active_transfers = max(0, self._active_transfers - 1)
+                    if self.explorer:
+                        self.explorer.set_transfer_status(None)
+                        self.explorer.refresh_view()
+                    if errors:
+                        messagebox.showwarning("Copy Warnings", "\n".join(errors[:5]))
+                self.after(0, _done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _explorer_move_entries(self, entries, target_dir: str) -> None:
+        if self.read_only or self.mvk is None or not entries:
+            return
+        dest_dir = target_dir.strip("/")
+        mvk_local = self.mvk
+        drive_local = self.drive_path
+        self._active_transfers += 1
+        if self.explorer:
+            self.explorer.set_transfer_status(f"Moving {len(entries)} item(s)...")
+
+        def _worker():
+            moved_any = False
+            errors = []
+            try:
+                for entry in entries:
+                    src_rel = entry.rel_path.strip("/")
+                    name = os.path.basename(src_rel)
+                    new_rel = f"{dest_dir}/{name}".strip("/") if dest_dir else name
+                    if new_rel == src_rel:
+                        continue
+                    try:
+                        if VaultManager.rename_path(drive_local, mvk_local, src_rel, new_rel) > 0:
+                            moved_any = True
+                    except Exception as e:
+                        errors.append(f"{entry.name}: {e}")
+                if moved_any and hasattr(VaultMountService, "reload_manifest"):
+                    VaultMountService.reload_manifest()
+            finally:
+                def _done():
+                    self._active_transfers = max(0, self._active_transfers - 1)
+                    if self.explorer:
+                        self.explorer.set_transfer_status(None)
+                        self.explorer.refresh_view()
+                    if errors:
+                        messagebox.showwarning("Move Warnings", "\n".join(errors[:5]))
                 self.after(0, _done)
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -859,6 +1433,8 @@ class CryptonApp(ctk.CTk):
     def _explorer_new_folder(self, parent_rel: str, folder_name: str) -> None:
         if self.read_only or self.mvk is None:
             return
+        from crypton.ui.explorer import is_valid_entry_name
+
         clean_name = folder_name.strip()
         if not is_valid_entry_name(clean_name):
             messagebox.showwarning("Invalid Name", 'Folder name cannot be empty, "."/"..", or contain <>:"/\\|?*.')
@@ -876,6 +1452,8 @@ class CryptonApp(ctk.CTk):
     def _explorer_rename(self, entry: VaultEntry, new_name: str) -> None:
         if self.read_only or self.mvk is None:
             return
+        from crypton.ui.explorer import is_valid_entry_name
+
         clean_new = new_name.strip()
         if not is_valid_entry_name(clean_new):
             messagebox.showwarning("Invalid Name", 'Name cannot be empty, "."/"..", or contain <>:"/\\|?*.')
@@ -913,16 +1491,30 @@ class CryptonApp(ctk.CTk):
         if self.mvk is None:
             return
         try:
-            report = VaultManager.verify_and_repair_vault(self.drive_path, self.mvk)
+            report = VaultManager.verify_and_repair_vault(self.drive_path, self.mvk, prune_orphans=False)
             if hasattr(VaultMountService, "reload_manifest"):
                 VaultMountService.reload_manifest()
             if self.explorer:
                 self.explorer.refresh_view()
-            messagebox.showinfo(
-                "Vault Integrity Verified",
+            orphan_cnt = report.get("orphan_count", 0)
+            orphan_bytes = report.get("orphan_bytes", 0)
+            msg = (
                 f"Active encrypted files: {report['remaining_files']}\n"
-                f"Orphaned records cleaned: {report['cleaned_count']}",
+                f"Dead manifest entries cleaned: {report['cleaned_count']}\n"
+                f"Unreferenced ciphertext blocks on USB: {orphan_cnt} ({format_size(orphan_bytes)})"
             )
+            if orphan_cnt > 0 and not self.read_only:
+                if messagebox.askyesno(
+                    "Vault Integrity & Orphan Blocks",
+                    msg + "\n\nDelete unreferenced ciphertext blocks to reclaim USB space?",
+                ):
+                    pruned = VaultManager.verify_and_repair_vault(self.drive_path, self.mvk, prune_orphans=True)
+                    messagebox.showinfo(
+                        "Garbage Collection Complete",
+                        f"Removed {pruned['pruned_orphans_count']} orphaned block(s), reclaiming {format_size(pruned['reclaimed_bytes'])}.",
+                    )
+                    return
+            messagebox.showinfo("Vault Integrity Verified", msg)
         except Exception as e:
             messagebox.showerror("Verification Failed", str(e))
 
@@ -981,8 +1573,31 @@ class CryptonApp(ctk.CTk):
             except Exception as e:
                 messagebox.showerror("Error", f"Failed to open file manager: {e}")
 
-    def handle_lock(self):
+    def _close_child_dialogs(self):
+        """Immediately tear down any preview, sync, or settings child dialogs before lock/close."""
+        for child in list(self.winfo_children()):
+            if isinstance(child, (ctk.CTkToplevel, tk.Toplevel)):
+                try:
+                    child.destroy()
+                except Exception:
+                    pass
+
+    def _has_active_mount_service(self) -> bool:
+        return bool(
+            getattr(VaultMountService, "_active_fs", None) is not None
+            or getattr(VaultMountService, "_active_service", None) is not None
+            or VaultMountService.get_flush_status().get("is_flushing", False)
+        )
+
+    def handle_lock(self, auto_locked: bool = False):
         try:
+            self._close_child_dialogs()
+            if self._idle_check_job:
+                try:
+                    self.after_cancel(self._idle_check_job)
+                except Exception:
+                    pass
+                self._idle_check_job = None
             if self.explorer and hasattr(self.explorer, "btn_lock_top") and self.explorer.btn_lock_top.winfo_exists():
                 self.explorer.btn_lock_top.configure(state="disabled", text="Locking...")
             if self.explorer:
@@ -1029,39 +1644,181 @@ class CryptonApp(ctk.CTk):
                 except Exception as e:
                     print(f"[Crypton Lock Error] {e}", file=sys.stderr)
                 finally:
-                    self.after(0, self._on_lock_complete)
+                    self.after(0, lambda al=auto_locked: self._on_lock_complete(auto_locked=al))
 
             threading.Thread(target=_worker, daemon=True).start()
         except Exception as e:
             print(f"[Crypton Handle Lock Error] {e}", file=sys.stderr)
-            self._on_lock_complete()
+            self._on_lock_complete(auto_locked=auto_locked)
 
-    def _on_lock_complete(self):
+    def _on_lock_complete(self, auto_locked: bool = False):
+        if self._closing or not self.winfo_exists():
+            return
+        self._close_child_dialogs()
         self.refresh_state()
-        messagebox.showinfo("Vault Locked", "Your files have been safely encrypted and unmounted.")
+        msg = (
+            "Your vault was automatically locked due to inactivity."
+            if auto_locked
+            else "Your files have been safely encrypted and unmounted."
+        )
+        messagebox.showinfo("Vault Locked", msg)
 
     def handle_gdrive_sync(self):
-        GDriveSyncDialog(self, self.drive_path, self.gdrive_auth)
+        GDriveSyncDialog(self, self.drive_path, self.gdrive_auth, mvk=self.mvk)
 
     def open_dev_settings(self):
         DeveloperSettingsDialog(self, self.drive_path)
 
-    def on_window_close(self):
+    def _finalize_close_cleanup(self):
         self._cleanup_preview_dir()
         if self.mountpoint:
-            VaultMountService.unmount(self.mountpoint)
+            try:
+                VaultMountService.unmount(self.mountpoint)
+            except Exception as e:
+                print(f"[Crypton Close Unmount Error] {e}", file=sys.stderr)
+            self.mountpoint = None
         if hasattr(self, "gdrive_auth") and self.gdrive_auth:
             self.gdrive_auth.wipe_credentials()
-        self.destroy()
+        self.mvk = None
+        self.read_only = False
+
+    def on_window_close(self):
+        if self._closing:
+            return
+        self._closing = True
+        self._close_child_dialogs()
+        for job_attr in ("_idle_check_job", "_poll_job"):
+            job = getattr(self, job_attr, None)
+            if job:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+                setattr(self, job_attr, None)
+
+        if not self._has_active_mount_service():
+            self._finalize_close_cleanup()
+            self.destroy()
+            return
+
+        if self.explorer:
+            self.explorer.set_transfer_status("Flushing writes & safely unmounting vault...")
+        if hasattr(self, "lbl_flush_status") and self.lbl_flush_status.winfo_exists():
+            self.lbl_flush_status.configure(
+                text="Flushing writes & safely unmounting vault...",
+                text_color=THEME.get("status_amber", "#D97706"),
+            )
+
+        def _worker():
+            try:
+                for _ in range(100):
+                    if not VaultMountService.get_flush_status().get("is_flushing", False):
+                        break
+                    time.sleep(0.15)
+                self._finalize_close_cleanup()
+            finally:
+                self.after(0, self.destroy)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+
+class InRamPreviewDialog(ctk.CTkToplevel):
+    """Zero-footprint preview modal rendering images or text straight from decrypted RAM."""
+
+    def __init__(
+        self,
+        master,
+        entry: VaultEntry,
+        payload: bytes,
+        is_image: bool,
+        on_open_external=None,
+    ):
+        super().__init__(master)
+        self.title(f"RAM Preview — {entry.name}")
+        self.geometry("760x560")
+        self.minsize(500, 380)
+        self.transient(master)
+        apply_dark_title_bar(self)
+        set_window_icon(self)
+
+        self._payload = payload
+        self._ctk_img = None
+
+        hdr = ctk.CTkFrame(self, fg_color="#EEF7EF", height=38, corner_radius=0)
+        hdr.pack(fill="x")
+        hdr.pack_propagate(False)
+        ctk.CTkLabel(
+            hdr,
+            text=f"🔒 RAM-Only Zero-Footprint Preview  •  {entry.name} ({format_size(len(payload))})",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color="#14532D",
+        ).pack(side="left", padx=12)
+
+        ctk.CTkButton(hdr, text="Close", width=70, height=26, command=self.destroy).pack(side="right", padx=(4, 10), pady=6)
+        if on_open_external:
+            def _open_ext():
+                self.destroy()
+                on_open_external()
+            ctk.CTkButton(
+                hdr,
+                text="Open in OS App",
+                width=120,
+                height=26,
+                fg_color=THEME["secondary"],
+                hover_color=THEME["secondary_hover"],
+                command=_open_ext,
+            ).pack(side="right", padx=4, pady=6)
+
+        body = ctk.CTkFrame(self, fg_color="#FFFFFF", corner_radius=0)
+        body.pack(fill="both", expand=True)
+
+        if is_image:
+            try:
+                from PIL import Image
+                pil_img = Image.open(io.BytesIO(payload))
+                pil_img.load()
+                max_w, max_h = 700, 470
+                w, h = pil_img.size
+                scale = min(max_w / max(w, 1), max_h / max(h, 1), 1.0)
+                disp_w, disp_h = max(1, int(w * scale)), max(1, int(h * scale))
+                self._ctk_img = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(disp_w, disp_h))
+                scroll = ctk.CTkScrollableFrame(body, fg_color="#1F1F1F", corner_radius=0)
+                scroll.pack(fill="both", expand=True)
+                ctk.CTkLabel(scroll, image=self._ctk_img, text="").pack(expand=True, pady=12)
+                return
+            except Exception as e:
+                ctk.CTkLabel(body, text=f"Unable to decode image in RAM: {e}", text_color=THEME["danger"]).pack(pady=30)
+                return
+
+        try:
+            text_str = payload.decode("utf-8")
+        except UnicodeDecodeError:
+            text_str = payload.decode("latin-1", errors="replace")
+
+        box = ctk.CTkTextbox(
+            body,
+            font=ctk.CTkFont(family="Courier New", size=12),
+            fg_color="#FFFFFF",
+            text_color="#1E1E1E",
+            wrap="word",
+        )
+        box.pack(fill="both", expand=True, padx=8, pady=8)
+        box.insert("1.0", text_str)
+        box.configure(state="disabled")
+
+    def destroy(self) -> None:
+        self._payload = b""
+        self._ctk_img = None
+        super().destroy()
 
 
 class DeveloperSettingsDialog(ctk.CTkToplevel):
-    """Developer & Performance Tuning Modal for RAM buffer settings."""
+    """Developer & Performance Tuning Modal for RAM buffer and Auto-Lock settings."""
 
     def __init__(self, master, drive_path: str):
         super().__init__(master)
         self.title("Developer & Performance Settings")
-        self.geometry("490x420")
+        self.geometry("490x525")
         self.resizable(False, False)
         self.configure(fg_color=THEME["bg"])
         try:
@@ -1073,9 +1830,11 @@ class DeveloperSettingsDialog(ctk.CTkToplevel):
         apply_dark_title_bar(self)
         set_window_icon(self)
 
+        self.master_app = master
         self.drive_path = drive_path
         self.settings = VaultManager.get_settings(drive_path)
         current_limit = self.settings.get("ram_limit_mb", 32)
+        current_autolock = int(self.settings.get("auto_lock_minutes", 0))
 
         # Header
         title = ctk.CTkLabel(
@@ -1141,9 +1900,19 @@ class DeveloperSettingsDialog(ctk.CTkToplevel):
             try:
                 st = os.statvfs("/dev/shm")
                 free_mb = (st.f_bavail * st.f_frsize) / (1024 * 1024)
-                total_mb = (st.f_blocks * st.f_frsize) / (1024 * 1024)
+                total_ram_gb = None
+                if os.path.isfile("/proc/meminfo"):
+                    with open("/proc/meminfo", "r", encoding="utf-8") as mf:
+                        for line in mf:
+                            if line.startswith("MemTotal:"):
+                                kb = int(line.split()[1])
+                                total_ram_gb = max(1, round(kb / (1024 * 1024)))
+                                break
                 shm_main = f"PC Fast RAM Cache (/dev/shm): {free_mb:,.0f} MB free"
-                shm_sub = f"Allocated from your PC's ~{round(total_mb*2/1024)} GB memory (NOT pendrive space)"
+                if total_ram_gb:
+                    shm_sub = f"Allocated from your PC's ~{total_ram_gb} GB memory (NOT pendrive space)"
+                else:
+                    shm_sub = "Volatile tmpfs memory cache (NOT pendrive space)"
             except Exception:
                 shm_main = "PC Fast RAM Cache: Available"
 
@@ -1233,7 +2002,49 @@ class DeveloperSettingsDialog(ctk.CTkToplevel):
             dropdown_text_color=THEME["text_dark"],
         )
         self.combo_limit.set(default_val)
-        self.combo_limit.pack(padx=15, pady=(0, 15), anchor="w")
+        self.combo_limit.pack(padx=15, pady=(0, 10), anchor="w")
+
+        ctk.CTkLabel(
+            setting_frame,
+            text="Auto-Lock Idle Timeout:",
+            font=ctk.CTkFont(size=12),
+            text_color=THEME["text_muted"],
+        ).pack(anchor="w", padx=15, pady=(2, 4))
+
+        default_al = f"{current_autolock} minutes" if current_autolock > 0 else "Off"
+        if default_al not in AUTO_LOCK_CHOICES:
+            default_al = "Off"
+        self.combo_autolock = ctk.CTkOptionMenu(
+            setting_frame,
+            values=AUTO_LOCK_CHOICES,
+            width=240,
+            height=34,
+            fg_color=THEME["card_bg"],
+            button_color=THEME["secondary"],
+            button_hover_color=THEME["secondary_hover"],
+            text_color=THEME["text_dark"],
+            dropdown_fg_color=THEME["card_bg"],
+            dropdown_text_color=THEME["text_dark"],
+        )
+        self.combo_autolock.set(default_al)
+        self.combo_autolock.pack(padx=15, pady=(0, 10), anchor="w")
+
+        kdf_info = ""
+        header_path = VaultManager.get_header_path(drive_path)
+        if os.path.isfile(header_path):
+            try:
+                with open(header_path, "rb") as hf:
+                    hdr = VaultHeader.deserialize(hf.read())
+                kdf_info = f"Vault Argon2id KDF: {hdr.memory_cost // 1024} MB RAM • {hdr.time_cost} iterations • {hdr.parallelism} lanes"
+            except Exception:
+                pass
+        if kdf_info:
+            ctk.CTkLabel(
+                setting_frame,
+                text=kdf_info,
+                font=ctk.CTkFont(size=10, weight="bold"),
+                text_color=THEME["text_muted"],
+            ).pack(anchor="w", padx=15, pady=(0, 10))
 
         # Feedback label
         self.lbl_status = ctk.CTkLabel(
@@ -1275,12 +2086,19 @@ class DeveloperSettingsDialog(ctk.CTkToplevel):
     def save_settings(self):
         val_str = self.combo_limit.get()
         limit_mb = int(val_str.split()[0])
+        al_str = self.combo_autolock.get() if hasattr(self, "combo_autolock") else "Off"
+        auto_lock_mins = 0 if al_str == "Off" else int(al_str.split()[0])
         self.settings["ram_limit_mb"] = limit_mb
+        self.settings["auto_lock_minutes"] = auto_lock_mins
         VaultManager.save_settings(self.drive_path, self.settings)
-        VaultMountService.update_ram_limit(limit_mb)
+        if hasattr(VaultMountService, "update_ram_limit"):
+            VaultMountService.update_ram_limit(limit_mb)
+        if hasattr(self.master_app, "update_auto_lock"):
+            self.master_app.update_auto_lock(auto_lock_mins)
         self.lbl_active_val.configure(text=f"{limit_mb} MB")
+        al_txt = f"{auto_lock_mins} min" if auto_lock_mins > 0 else "Off"
         self.lbl_status.configure(
-            text=f"Saved! Limit updated to {limit_mb} MB.",
+            text=f"Saved! RAM Limit: {limit_mb} MB • Auto-Lock: {al_txt}",
             text_color=THEME["status_green"],
         )
 
@@ -1288,7 +2106,7 @@ class DeveloperSettingsDialog(ctk.CTkToplevel):
 class GDriveSyncDialog(ctk.CTkToplevel):
     """Zero-Knowledge Google Drive Cloud Backup, Restore, and Two-Way Sync Modal."""
 
-    def __init__(self, master, drive_path: str, auth: GDriveAuth):
+    def __init__(self, master, drive_path: str, auth: GDriveAuth, mvk: Optional[bytes] = None):
         super().__init__(master)
         self.title("Google Drive Cloud Backup & Sync")
         self.geometry("560x530")
@@ -1306,6 +2124,7 @@ class GDriveSyncDialog(ctk.CTkToplevel):
         self.master_app = master
         self.drive_path = drive_path
         self.auth = auth
+        self.mvk = mvk
         self.sync_engine = GDriveSync(auth=auth)
         self._is_busy = False
 
@@ -1585,11 +2404,26 @@ class GDriveSyncDialog(ctk.CTkToplevel):
 
                 if self.auth.is_authenticated():
                     status = self.sync_engine.get_sync_status(self.drive_path)
-                    self.after(0, lambda s=status: (
+                    delta_txt = (
+                        f"Pending: {status['pending_upload']} to upload | {status['pending_download']} to download ({status['in_sync']} synced)"
+                    )
+                    if self.mvk is not None:
+                        try:
+                            diff = self.sync_engine.get_manifest_diff_summary(self.drive_path, self.mvk)
+                            if diff.get("key_mismatch"):
+                                delta_txt = "Cloud backup uses a different vault password/key"
+                            elif not diff.get("cloud_exists"):
+                                delta_txt = f"Local: {diff['local_files']} files ({format_size(diff['local_bytes'])}) | Cloud: empty"
+                            else:
+                                delta_txt = (
+                                    f"Files: {diff['local_files']} local vs {diff['cloud_files']} cloud | "
+                                    f"+{len(diff['local_only'])} local, +{len(diff['cloud_only'])} cloud, {len(diff['modified'])} modified"
+                                )
+                        except Exception:
+                            pass
+                    self.after(0, lambda s=status, dt=delta_txt: (
                         self.lbl_cloud_info.configure(text=f"☁️ Google Drive: {s['cloud_chunks']} chunks"),
-                        self.lbl_delta_info.configure(
-                            text=f"Pending: {s['pending_upload']} to upload | {s['pending_download']} to download ({s['in_sync']} synced)"
-                        ),
+                        self.lbl_delta_info.configure(text=dt),
                     ))
                 elif self.auth.has_valid_client_config():
                     self.after(0, lambda: (
