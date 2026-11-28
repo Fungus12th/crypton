@@ -399,16 +399,21 @@ impl CryptonGuiApp {
                     self.password.zeroize();
                     match res {
                         Ok((mvk, mp, rep, settings, ro)) => {
-                            let ltx = self.limit_alert_tx.clone();
-                            VaultMountBridge::set_limit_callback(Some(Arc::new(move |rel, sz, _act| {
-                                let _ = ltx.send((rel.to_string(), sz));
-                            })));
-                            self.explorer = Some(ExplorerState::new(
-                                self.drive_path.clone(),
-                                mvk.clone(),
-                                mp.clone(),
-                                ro,
-                            ));
+                            if cfg!(target_os = "windows") {
+                                let ltx = self.limit_alert_tx.clone();
+                                VaultMountBridge::set_limit_callback(Some(Arc::new(move |rel, sz, _act| {
+                                    let _ = ltx.send((rel.to_string(), sz));
+                                })));
+                                self.explorer = Some(ExplorerState::new(
+                                    self.drive_path.clone(),
+                                    mvk.clone(),
+                                    mp.clone(),
+                                    ro,
+                                ));
+                            } else {
+                                VaultMountBridge::set_limit_callback(None);
+                                self.explorer = None;
+                            }
                             self.mvk = Some(mvk);
                             self.mountpoint = Some(mp);
                             self.settings = settings.clone();
@@ -472,6 +477,39 @@ impl CryptonGuiApp {
                     self.busy_label = None;
                     match res {
                         Ok(rep) => {
+                            if rep.pruned_orphans_count > 0 {
+                                if rep.cleaned_count > 0 {
+                                    self.banner = Some(Banner::ok(format!(
+                                        "Integrity repaired: cleaned {} stale index item(s) and pruned {} orphan blob(s) ({} reclaimed).",
+                                        rep.cleaned_count,
+                                        rep.pruned_orphans_count,
+                                        format_size(rep.reclaimed_bytes)
+                                    )));
+                                } else {
+                                    self.banner = Some(Banner::ok(format!(
+                                        "Orphans cleared: pruned {} unreferenced blob(s), reclaimed {}.",
+                                        rep.pruned_orphans_count,
+                                        format_size(rep.reclaimed_bytes)
+                                    )));
+                                }
+                            } else if rep.orphan_count > 0 {
+                                self.banner = Some(Banner::warn(format!(
+                                    "Integrity audit found {} orphan blob(s) ({}). Use Prune Orphans to reclaim space.",
+                                    rep.orphan_count,
+                                    format_size(rep.orphan_bytes)
+                                )));
+                            } else if rep.cleaned_count > 0 {
+                                self.banner = Some(Banner::ok(format!(
+                                    "Integrity repaired: cleaned {} stale index item(s); {} healthy file(s), 0 orphans.",
+                                    rep.cleaned_count,
+                                    rep.remaining_files
+                                )));
+                            } else {
+                                self.banner = Some(Banner::ok(format!(
+                                    "Vault integrity verified cleanly ({} healthy file(s), 0 orphans).",
+                                    rep.remaining_files
+                                )));
+                            }
                             self.verify_modal.report = Some(rep);
                             self.verify_modal.open = true;
                         }
@@ -651,6 +689,9 @@ impl CryptonGuiApp {
         thread::spawn(move || {
             let res = VaultManager::verify_and_repair_vault(&drive, &mvk, prune_orphans)
                 .map_err(|e| format!("Verification error: {e}"));
+            if res.is_ok() {
+                VaultMountBridge::reload_manifest();
+            }
             let _ = tx.send(BgResult::VerifyDone(res));
         });
     }
@@ -796,7 +837,7 @@ impl CryptonGuiApp {
                     .color(TEXT_DARK),
             );
             ui.label(
-                RichText::new("Portable Encrypted USB Vault — Native Rust (v2.1.0)")
+                RichText::new("Portable Encrypted USB Vault — Native Rust (v2.1.2)")
                     .size(12.0)
                     .color(TEXT_MUTED),
             );
@@ -1109,21 +1150,21 @@ impl CryptonGuiApp {
                     open_in_file_manager(mp);
                 }
             }
-            ui.add_space(6.0);
-            if ui
-                .add_enabled(
-                    !busy && self.explorer.is_some(),
-                    themed_button(
-                        "Open Built-in Crypton Explorer (RAM Preview / >50 MB Files)",
-                        BTN_CLOUD,
-                        Vec2::new(ui.available_width(), 34.0),
-                    ),
-                )
-                .clicked()
-            {
-                self.set_explorer_mode(ctx, true);
-            }
             if cfg!(target_os = "windows") {
+                ui.add_space(6.0);
+                if ui
+                    .add_enabled(
+                        !busy && self.explorer.is_some(),
+                        themed_button(
+                            "Open Built-in Crypton Explorer (RAM Preview / >50 MB Files)",
+                            BTN_CLOUD,
+                            Vec2::new(ui.available_width(), 34.0),
+                        ),
+                    )
+                    .clicked()
+                {
+                    self.set_explorer_mode(ctx, true);
+                }
                 ui.add_space(4.0);
                 egui::Frame::none()
                     .fill(WARN_BG)
@@ -1233,6 +1274,7 @@ impl CryptonGuiApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .default_width(390.0)
             .show(ctx, |ui| {
                 if let Some((total_mb, avail_mb, shmem_opt)) = system_ram_telemetry() {
@@ -1249,8 +1291,12 @@ impl CryptonGuiApp {
                 }
 
                 ui.label(
-                    RichText::new("FUSE RAM Staging Buffer Limit (/dev/shm spill threshold):")
-                        .strong(),
+                    RichText::new(if cfg!(target_os = "linux") {
+                        "FUSE Write Staging RAM Limit (/dev/shm spill threshold):"
+                    } else {
+                        "Write Staging RAM Limit (disk spill threshold):"
+                    })
+                    .strong(),
                 );
                 egui::ComboBox::from_id_salt("ram_limit_combo")
                     .selected_text(format!("{} MB per open file", self.dev_modal.ram_limit_mb))
@@ -1264,7 +1310,7 @@ impl CryptonGuiApp {
                         }
                     });
                 ui.label(
-                    RichText::new("Files larger than this limit automatically spill staging to .crypton/tmp.")
+                    RichText::new("Writes larger than this limit automatically spill staging to .crypton/tmp. Reads stream directly without writing temp files.")
                         .size(11.5)
                         .color(TEXT_MUTED),
                 );
@@ -1330,6 +1376,7 @@ impl CryptonGuiApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .default_width(370.0)
             .show(ctx, |ui| {
                 ui.label(
@@ -1407,6 +1454,7 @@ impl CryptonGuiApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .default_width(390.0)
             .show(ctx, |ui| {
                 if let Some(rep) = &self.verify_modal.report {
@@ -1429,7 +1477,7 @@ impl CryptonGuiApp {
                             .strong(),
                         );
                     }
-                    if rep.orphan_count > 0 && rep.pruned_orphans_count == 0 {
+                    if rep.orphan_count > 0 && rep.pruned_orphans_count == 0 && !self.read_only_mode {
                         ui.add_space(10.0);
                         if ui
                             .add_enabled(
@@ -1475,6 +1523,7 @@ impl CryptonGuiApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .default_width(430.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {

@@ -12,7 +12,7 @@
   <a href="https://github.com/Fungus12th/crypton/actions/workflows/ci.yml">
     <img src="https://github.com/Fungus12th/crypton/actions/workflows/ci.yml/badge.svg" alt="CI Status">
   </a>
-  <img src="https://img.shields.io/badge/Version-v2.1.0-brightgreen" alt="Version">
+  <img src="https://img.shields.io/badge/Version-v2.1.2-brightgreen" alt="Version">
   <img src="https://img.shields.io/badge/Rust-Cargo-orange" alt="Built with Rust">
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-blue" alt="Platform">
   <img src="https://img.shields.io/badge/Security-AES--256--GCM-success" alt="Cipher">
@@ -28,7 +28,7 @@
 
 **Crypton** is a portable, zero-installation encrypted vault designed to live directly on generic USB flash drives. Unlock, browse, edit, and stream your private files across Linux and Windows with **zero admin rights** and **zero plaintext leftover files**.
 
-Built completely in native **Rust + `egui` (`eframe`)** starting in **v2.1.0**, Crypton ships as compact single executables (`~5–7 MB`) with instant startup while staying **100% binary-compatible** with existing `v1.1.x` `.crypton` vaults.
+Built completely in native **Rust + `egui` (`eframe`)** (`v2.1.x`), Crypton ships as compact single executables (`~5–7 MB`) with instant startup while staying **100% binary-compatible** with existing `v1.1.x` `.crypton` vaults.
 
 ```mermaid
 flowchart LR
@@ -38,7 +38,7 @@ flowchart LR
     CORE -->|"Optional Backup"| GDRIVE["Google Drive (Zero-Knowledge Ciphertext Only)"]
 ```
 
-- **Linux (`crypton-linux.exe`)**: Mounts natively as `Vault_Unlocked` via user-space FUSE3 — manage files directly in GNOME Files (Nautilus), Dolphin, or Thunar with no size cap, or switch into the built-in Crypton Explorer.
+- **Linux (`crypton-linux.exe`)**: Mounts natively as `Vault_Unlocked` via user-space FUSE3 — manage and stream files directly in GNOME Files (Nautilus), Dolphin, Thunar, or your media player with zero size cap and zero temp-file copies on reads.
 - **Windows (`crypton-windows.exe`)**: Mounts `Z:\` via an ephemeral localhost WebDAV streaming engine (with `subst` fallback) and includes a Windows 10-style Built-in Crypton Explorer to bypass Windows WebClient's 50 MB cap cleanly.
 
 ---

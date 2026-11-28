@@ -1,6 +1,8 @@
 #![cfg(target_os = "linux")]
 
-use crypton_core::crypto::{decrypt_stream, derive_file_key, encrypt_stream, CHUNK_SIZE};
+use crypton_core::crypto::{
+    decrypt_stream, derive_file_key, encrypt_stream, VaultStreamReader, CHUNK_SIZE,
+};
 use crypton_core::{
     clean_rel_path, FileRecord, FlushStatus, FlushTracker, SecretKey, VaultError, VaultManager,
 };
@@ -17,11 +19,33 @@ use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 const TTL: Duration = Duration::from_secs(1);
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn cleanup_empty_staging_parents(roots: &[PathBuf], file_path: &Path) {
+    let mut cur = file_path.parent();
+    while let Some(dir) = cur {
+        if roots.iter().any(|r| r == dir) {
+            break;
+        }
+        let is_empty = fs::read_dir(dir)
+            .map(|mut rd| rd.next().is_none())
+            .unwrap_or(false);
+        if is_empty {
+            let _ = fs::remove_dir(dir);
+            cur = dir.parent();
+        } else {
+            break;
+        }
+    }
+}
 
 fn f64_to_systime(ts: f64) -> SystemTime {
     if ts > 0.0 && ts.is_finite() {
@@ -42,11 +66,18 @@ fn ensure_private_file(path: &Path) {
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
 }
 
+enum HandleBacking {
+    Stream(VaultStreamReader),
+    Staging {
+        file: File,
+        staging_path: PathBuf,
+        writing: bool,
+    },
+}
+
 struct OpenHandle {
-    file: File,
     rel_path: String,
-    staging_path: PathBuf,
-    writing: bool,
+    backing: HandleBacking,
 }
 
 struct FsInner {
@@ -62,14 +93,35 @@ struct FsInner {
     ino_to_path: HashMap<u64, String>,
     next_ino: u64,
     fh_counter: u64,
-    open_handles: HashMap<u64, OpenHandle>,
+    open_handles: HashMap<u64, Arc<Mutex<OpenHandle>>>,
+    open_handle_rels: HashMap<u64, String>,
     write_generations: HashMap<String, u64>,
     dirty_staging: HashSet<String>,
     change_seq: u64,
+    dir_mtime: SystemTime,
     tracker: FlushTracker,
 }
 
 impl FsInner {
+    fn bump_change(&mut self) {
+        self.change_seq += 1;
+        self.dir_mtime = SystemTime::now();
+    }
+
+    fn alloc_fh(&mut self, rel: String, backing: HandleBacking) -> u64 {
+        let fh = self.fh_counter;
+        self.fh_counter += 1;
+        self.open_handle_rels.insert(fh, rel.clone());
+        self.open_handles.insert(
+            fh,
+            Arc::new(Mutex::new(OpenHandle {
+                rel_path: rel,
+                backing,
+            })),
+        );
+        fh
+    }
+
     fn queue_encrypt_for_staging(
         &mut self,
         rel: &str,
@@ -88,7 +140,7 @@ impl FsInner {
         let g = self.write_generations.get(rel).copied().unwrap_or(0) + 1;
         self.write_generations.insert(rel.to_string(), g);
         self.dirty_staging.insert(rel.to_string());
-        self.change_seq += 1;
+        self.bump_change();
         Some((rel.to_string(), stg.to_path_buf(), f_mtime, g))
     }
 
@@ -202,7 +254,7 @@ impl FsInner {
         let uid = unsafe { libc::geteuid() };
         let gid = unsafe { libc::getegid() };
         if rel.is_empty() {
-            let now = SystemTime::now();
+            let now = self.dir_mtime;
             return Some(FileAttr {
                 ino: FUSE_ROOT_ID,
                 size: 4096,
@@ -277,7 +329,7 @@ impl FsInner {
 
         if is_dir {
             let ino = self.alloc_inode(rel);
-            let now = SystemTime::now();
+            let now = self.dir_mtime;
             return Some(FileAttr {
                 ino,
                 size: 4096,
@@ -303,25 +355,35 @@ impl FsInner {
         if self.ram_limit == 0 || target_end <= self.ram_limit || self.disk_staging_dir == self.ram_staging_dir {
             return;
         }
-        let Some(h) = self.open_handles.get(&fh) else {
+        let Some(handle_arc) = self.open_handles.get(&fh).cloned() else {
             return;
         };
-        if !h.staging_path.starts_with(&self.ram_staging_dir) {
-            return;
-        }
+        let mut h = lock_unpoisoned(&handle_arc);
         let rel = h.rel_path.clone();
-        let ref_count = self.open_handles.values().filter(|oh| oh.rel_path == rel).count();
+        let cur_stg = match &h.backing {
+            HandleBacking::Staging { staging_path, .. }
+                if staging_path.starts_with(&self.ram_staging_dir) =>
+            {
+                staging_path.clone()
+            }
+            _ => return,
+        };
+        let ref_count = self.open_handle_rels.values().filter(|r| *r == &rel).count();
         if ref_count != 1 {
             return;
         }
-        let cur_stg = h.staging_path.clone();
         let disk_stg = self.staging_path(&rel, true, true);
         if fs::copy(&cur_stg, &disk_stg).is_ok() {
             ensure_private_file(&disk_stg);
             if let Ok(new_file) = OpenOptions::new().read(true).write(true).open(&disk_stg) {
-                if let Some(h_mut) = self.open_handles.get_mut(&fh) {
-                    h_mut.file = new_file;
-                    h_mut.staging_path = disk_stg;
+                if let HandleBacking::Staging {
+                    ref mut file,
+                    ref mut staging_path,
+                    ..
+                } = h.backing
+                {
+                    *file = new_file;
+                    *staging_path = disk_stg;
                     let _ = fs::remove_file(&cur_stg);
                 }
             }
@@ -344,6 +406,8 @@ impl FsInner {
 
 pub struct CryptonFS {
     inner: Arc<Mutex<FsInner>>,
+    tracker: FlushTracker,
+    staging_decrypt_lock: Arc<Mutex<()>>,
     pool: rayon::ThreadPool,
 }
 
@@ -377,6 +441,7 @@ impl CryptonFS {
         let mut ino_to_path = HashMap::new();
         path_to_ino.insert(String::new(), FUSE_ROOT_ID);
         ino_to_path.insert(FUSE_ROOT_ID, String::new());
+        let tracker = FlushTracker::new();
 
         let mut inner = FsInner {
             drive_path: drive_path.to_path_buf(),
@@ -392,10 +457,12 @@ impl CryptonFS {
             next_ino: FUSE_ROOT_ID + 1,
             fh_counter: 1,
             open_handles: HashMap::new(),
+            open_handle_rels: HashMap::new(),
             write_generations: HashMap::new(),
             dirty_staging: HashSet::new(),
             change_seq: 0,
-            tracker: FlushTracker::new(),
+            dir_mtime: SystemTime::now(),
+            tracker: tracker.clone(),
         };
         inner.init_virtual_dirs();
 
@@ -406,36 +473,30 @@ impl CryptonFS {
 
         Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
+            tracker,
+            staging_decrypt_lock: Arc::new(Mutex::new(())),
             pool,
         })
     }
 
-    pub(crate) fn clone_shared(&self) -> Arc<Mutex<FsInner>> {
-        self.inner.clone()
+    pub(crate) fn clone_shared(&self) -> (Arc<Mutex<FsInner>>, FlushTracker) {
+        (self.inner.clone(), self.tracker.clone())
     }
 
     pub(crate) fn update_ram_limit(inner: &Arc<Mutex<FsInner>>, limit_mb: u64) {
-        let mut guard = inner.lock().unwrap();
+        let mut guard = lock_unpoisoned(inner);
         guard.ram_limit = limit_mb * 1024 * 1024;
     }
 
-    pub(crate) fn flush_status(inner: &Arc<Mutex<FsInner>>) -> FlushStatus {
-        let guard = inner.lock().unwrap();
-        guard.tracker.status()
-    }
-
-    pub(crate) fn cleanup_inner(inner: &Arc<Mutex<FsInner>>) {
-        let tracker = {
-            let guard = inner.lock().unwrap();
-            guard.tracker.clone()
-        };
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    pub(crate) fn cleanup_inner(inner: &Arc<Mutex<FsInner>>, tracker: &FlushTracker) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         while tracker.status().is_flushing && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(25));
         }
         let roots: Vec<PathBuf> = {
-            let mut guard = inner.lock().unwrap();
+            let mut guard = lock_unpoisoned(inner);
             guard.open_handles.clear();
+            guard.open_handle_rels.clear();
             guard.staging_roots().into_iter().map(Path::to_path_buf).collect()
         };
         for r in roots {
@@ -446,11 +507,52 @@ impl CryptonFS {
     }
 
     pub fn ram_staging_dir(&self) -> PathBuf {
-        self.inner.lock().unwrap().ram_staging_dir.clone()
+        lock_unpoisoned(&self.inner).ram_staging_dir.clone()
     }
 
     pub fn disk_staging_dir(&self) -> PathBuf {
-        self.inner.lock().unwrap().disk_staging_dir.clone()
+        lock_unpoisoned(&self.inner).disk_staging_dir.clone()
+    }
+
+    fn materialize_to_staging(
+        &self,
+        drive_path: &Path,
+        mvk: &SecretKey,
+        rec: &FileRecord,
+        rel: &str,
+        target: &Path,
+    ) -> std::result::Result<PathBuf, i32> {
+        let _dguard = lock_unpoisoned(&self.staging_decrypt_lock);
+        {
+            let guard = lock_unpoisoned(&self.inner);
+            if let Some(existing) = guard.find_staging_file(rel) {
+                return Ok(existing);
+            }
+        }
+        if let Some(parent) = target.parent() {
+            ensure_private_dir(parent);
+        }
+        let enc_p = VaultManager::resolve_encrypted_path(drive_path, rec, rel).map_err(|_| libc::EIO)?;
+        let fk = derive_file_key(mvk, &rec.file_id).map_err(|_| libc::EIO)?;
+        let part_path = target.with_file_name(format!(".crypton_part_{}", Uuid::new_v4().simple()));
+        let decrypt_res = (|| -> crypton_core::Result<()> {
+            let mut fi = BufReader::with_capacity(256 * 1024, File::open(&enc_p)?);
+            let mut fo = BufWriter::with_capacity(256 * 1024, File::create(&part_path)?);
+            decrypt_stream(&mut fi, &mut fo, &fk)?;
+            fo.flush()?;
+            Ok(())
+        })();
+        if decrypt_res.is_err() {
+            let _ = fs::remove_file(&part_path);
+            return Err(libc::EIO);
+        }
+        ensure_private_file(&part_path);
+        if fs::rename(&part_path, target).is_err() {
+            let _ = fs::remove_file(&part_path);
+            return Err(libc::EIO);
+        }
+        ensure_private_file(target);
+        Ok(target.to_path_buf())
     }
 
     fn schedule_async_encrypt(&self, rel: String, staging_path: PathBuf, f_mtime: f64, gen: u64) {
@@ -531,8 +633,8 @@ impl CryptonFS {
         match res {
             Ok((actual_sz, sha_hex)) => {
                 let vlock = crypton_core::vault::get_vault_lock(&drive_path);
-                let _vguard = vlock.lock().unwrap();
-                let mut guard = inner_arc.lock().unwrap();
+                let _vguard = lock_unpoisoned(&vlock);
+                let mut guard = lock_unpoisoned(inner_arc);
                 if guard.write_generations.get(rel).copied().unwrap_or(0) != gen {
                     let _ = fs::remove_file(&dst_enc);
                     drop(guard);
@@ -561,13 +663,29 @@ impl CryptonFS {
                     if VaultManager::save_manifest_locked(&drive_path, &mvk, &disk_manifest).is_ok() {
                         guard.manifest = disk_manifest;
                         guard.dirty_staging.remove(rel);
+                        let still_open = guard.open_handle_rels.values().any(|r| r == rel);
+                        if !still_open && staging_path.is_file() {
+                            let roots: Vec<PathBuf> = guard
+                                .staging_roots()
+                                .into_iter()
+                                .map(Path::to_path_buf)
+                                .collect();
+                            let _ = fs::remove_file(staging_path);
+                            cleanup_empty_staging_parents(&roots, staging_path);
+                        }
                         guard.init_virtual_dirs();
-                        guard.change_seq += 1;
+                        guard.bump_change();
                     }
                 }
             }
             Err(_) => {
                 let _ = fs::remove_file(&dst_enc);
+                let mut guard = lock_unpoisoned(inner_arc);
+                if guard.write_generations.get(rel).copied().unwrap_or(0) == gen
+                    && !guard.open_handle_rels.values().any(|r| r == rel)
+                {
+                    guard.dirty_staging.remove(rel);
+                }
             }
         }
         tracker.file_done();
@@ -576,7 +694,7 @@ impl CryptonFS {
 
 impl Filesystem for CryptonFS {
     fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock_unpoisoned(&self.inner);
         let Some(rel) = guard.child_rel(parent, name) else {
             reply.error(libc::ENOENT);
             return;
@@ -588,7 +706,7 @@ impl Filesystem for CryptonFS {
     }
 
     fn getattr(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyAttr) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock_unpoisoned(&self.inner);
         let Some(rel) = guard.ino_to_path.get(&ino).cloned() else {
             reply.error(libc::ENOENT);
             return;
@@ -617,66 +735,100 @@ impl Filesystem for CryptonFS {
         _flags: Option<u32>,
         reply: ReplyAttr,
     ) {
-        let mut guard = self.inner.lock().unwrap();
-        if guard.read_only && size.is_some() {
-            reply.error(libc::EROFS);
-            return;
-        }
-        let Some(rel) = guard.ino_to_path.get(&ino).cloned() else {
-            reply.error(libc::ENOENT);
-            return;
+        let mut prep_materialize: Option<(PathBuf, SecretKey, FileRecord, String, PathBuf, u64)> = None;
+        let rel = {
+            let mut guard = lock_unpoisoned(&self.inner);
+            if guard.read_only && size.is_some() {
+                reply.error(libc::EROFS);
+                return;
+            }
+            let Some(rel) = guard.ino_to_path.get(&ino).cloned() else {
+                reply.error(libc::ENOENT);
+                return;
+            };
+
+            if let Some(new_len) = size {
+                if let Some(fh_id) = fh {
+                    if guard.open_handles.contains_key(&fh_id) {
+                        guard.maybe_spill_to_disk(fh_id, new_len);
+                        if let Some(handle_arc) = guard.open_handles.get(&fh_id).cloned() {
+                            let mut h = lock_unpoisoned(&handle_arc);
+                            match h.backing {
+                                HandleBacking::Staging {
+                                    ref mut file,
+                                    ref mut writing,
+                                    ..
+                                } => {
+                                    *writing = true;
+                                    if file.set_len(new_len).is_err() {
+                                        reply.error(libc::EIO);
+                                        return;
+                                    }
+                                }
+                                HandleBacking::Stream(_) => {
+                                    reply.error(libc::EBADF);
+                                    return;
+                                }
+                            }
+                        }
+                        let attr_opt = guard.getattr_for_rel(&rel);
+                        match attr_opt {
+                            Some(attr) => reply.attr(&TTL, &attr),
+                            None => reply.error(libc::ENOENT),
+                        }
+                        return;
+                    }
+                }
+
+                if guard.find_staging_file(&rel).is_none() {
+                    let Some(rec) = guard.manifest.get(&rel).cloned() else {
+                        reply.error(libc::ENOENT);
+                        return;
+                    };
+                    let use_disk = guard.ram_limit > 0 && new_len.max(rec.size) > guard.ram_limit;
+                    let target = guard.staging_path(&rel, true, use_disk);
+                    if new_len > 0 {
+                        prep_materialize = Some((
+                            guard.drive_path.clone(),
+                            guard.mvk.clone(),
+                            rec,
+                            rel.clone(),
+                            target,
+                            new_len,
+                        ));
+                    } else {
+                        let _ = File::create(&target);
+                        ensure_private_file(&target);
+                    }
+                }
+            }
+            rel
         };
 
+        if let Some((drive_path, mvk, rec, rel_m, target, _)) = prep_materialize {
+            if let Err(err) = self.materialize_to_staging(&drive_path, &mvk, &rec, &rel_m, &target) {
+                reply.error(err);
+                return;
+            }
+        }
+
         let mut pending_work = None;
-        if let Some(new_len) = size {
-            if let Some(fh_id) = fh {
-                if guard.open_handles.contains_key(&fh_id) {
-                    guard.maybe_spill_to_disk(fh_id, new_len);
-                    if let Some(h) = guard.open_handles.get_mut(&fh_id) {
-                        h.writing = true;
-                        if let Err(_) = h.file.set_len(new_len) {
+        let attr_opt = {
+            let mut guard = lock_unpoisoned(&self.inner);
+            if let Some(new_len) = size {
+                if let Some(stg) = guard.find_staging_file(&rel) {
+                    if let Ok(f) = OpenOptions::new().write(true).open(&stg) {
+                        if f.set_len(new_len).is_err() {
                             reply.error(libc::EIO);
                             return;
                         }
                     }
+                    pending_work = guard.queue_encrypt_for_staging(&rel, &stg);
                 }
-            } else {
-                let existing_stg = guard.find_staging_file(&rel);
-                let stg = match existing_stg {
-                    Some(p) => p,
-                    None => {
-                        let Some(rec) = guard.manifest.get(&rel).cloned() else {
-                            reply.error(libc::ENOENT);
-                            return;
-                        };
-                        let use_disk = guard.ram_limit > 0 && new_len.max(rec.size) > guard.ram_limit;
-                        let target = guard.staging_path(&rel, true, use_disk);
-                        if new_len > 0 {
-                            if let Ok(enc_p) = VaultManager::resolve_encrypted_path(&guard.drive_path, &rec, &rel) {
-                                if let Ok(fk) = derive_file_key(&guard.mvk, &rec.file_id) {
-                                    if let Ok(mut fi) = File::open(enc_p) {
-                                        if let Ok(mut fo) = File::create(&target) {
-                                            let _ = decrypt_stream(&mut fi, &mut fo, &fk);
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            let _ = File::create(&target);
-                        }
-                        ensure_private_file(&target);
-                        target
-                    }
-                };
-                if let Ok(f) = OpenOptions::new().write(true).open(&stg) {
-                    let _ = f.set_len(new_len);
-                }
-                pending_work = guard.queue_encrypt_for_staging(&rel, &stg);
             }
-        }
+            guard.getattr_for_rel(&rel)
+        };
 
-        let attr_opt = guard.getattr_for_rel(&rel);
-        drop(guard);
         if let Some((r, sp, mt, gen)) = pending_work {
             self.schedule_async_encrypt(r, sp, mt, gen);
         }
@@ -694,7 +846,11 @@ impl Filesystem for CryptonFS {
         offset: i64,
         mut reply: ReplyDirectory,
     ) {
-        let mut guard = self.inner.lock().unwrap();
+        if offset < 0 {
+            reply.error(libc::EINVAL);
+            return;
+        }
+        let mut guard = lock_unpoisoned(&self.inner);
         let Some(rel) = guard.ino_to_path.get(&ino).cloned() else {
             reply.error(libc::ENOENT);
             return;
@@ -780,7 +936,7 @@ impl Filesystem for CryptonFS {
         let drive = guard.drive_path.clone();
         let mvk = guard.mvk.clone();
         let _ = VaultManager::create_folder(&drive, &mvk, &clean);
-        guard.change_seq += 1;
+        guard.bump_change();
         match guard.getattr_for_rel(&clean) {
             Some(attr) => reply.entry(&TTL, &attr, 0),
             None => reply.error(libc::EIO),
@@ -788,7 +944,7 @@ impl Filesystem for CryptonFS {
     }
 
     fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock_unpoisoned(&self.inner);
         if guard.read_only {
             reply.error(libc::EROFS);
             return;
@@ -812,6 +968,9 @@ impl Filesystem for CryptonFS {
             return;
         }
         guard.virtual_dirs.remove(&rel);
+        if let Some(ino) = guard.path_to_ino.remove(&rel) {
+            guard.ino_to_path.remove(&ino);
+        }
         for root in guard.staging_roots().into_iter().map(Path::to_path_buf).collect::<Vec<_>>() {
             let mut sd = root;
             for c in rel.split('/').filter(|s| !s.is_empty()) {
@@ -828,12 +987,12 @@ impl Filesystem for CryptonFS {
             guard.manifest = m;
         }
         guard.init_virtual_dirs();
-        guard.change_seq += 1;
+        guard.bump_change();
         reply.ok();
     }
 
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock_unpoisoned(&self.inner);
         if guard.read_only {
             reply.error(libc::EROFS);
             return;
@@ -849,6 +1008,9 @@ impl Filesystem for CryptonFS {
         let g = guard.write_generations.get(&rel).copied().unwrap_or(0) + 1;
         guard.write_generations.insert(rel.clone(), g);
         guard.dirty_staging.remove(&rel);
+        if let Some(ino) = guard.path_to_ino.remove(&rel) {
+            guard.ino_to_path.remove(&ino);
+        }
         for root in guard.staging_roots().into_iter().map(Path::to_path_buf).collect::<Vec<_>>() {
             let mut sp = root;
             for c in rel.split('/').filter(|s| !s.is_empty()) {
@@ -865,7 +1027,7 @@ impl Filesystem for CryptonFS {
             guard.manifest = m;
         }
         guard.init_virtual_dirs();
-        guard.change_seq += 1;
+        guard.bump_change();
         reply.ok();
     }
 
@@ -879,7 +1041,7 @@ impl Filesystem for CryptonFS {
         _flags: u32,
         reply: ReplyEmpty,
     ) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock_unpoisoned(&self.inner);
         if guard.read_only {
             reply.error(libc::EROFS);
             return;
@@ -950,11 +1112,33 @@ impl Filesystem for CryptonFS {
                     moved_stg = Some(new_c);
                 }
             }
-            for h in guard.open_handles.values_mut() {
+            let mut has_writer = false;
+            let handle_arcs: Vec<(u64, Arc<Mutex<OpenHandle>>)> = guard
+                .open_handles
+                .iter()
+                .map(|(&fh, h)| (fh, h.clone()))
+                .collect();
+            for (fh, h_arc) in handle_arcs {
+                let mut h = lock_unpoisoned(&h_arc);
                 if h.rel_path == old_rel {
                     h.rel_path = new_rel.clone();
-                    if let Some(ref ms) = moved_stg {
-                        h.staging_path = ms.clone();
+                    guard.open_handle_rels.insert(fh, new_rel.clone());
+                    if let HandleBacking::Staging {
+                        ref mut staging_path,
+                        writing,
+                        ..
+                    } = h.backing
+                    {
+                        if let Some(ref ms) = moved_stg {
+                            *staging_path = ms.clone();
+                        }
+                        if writing {
+                            has_writer = true;
+                        }
+                    }
+                } else if h.rel_path == new_rel {
+                    if let HandleBacking::Staging { writing: true, .. } = h.backing {
+                        has_writer = true;
                     }
                 }
             }
@@ -966,10 +1150,6 @@ impl Filesystem for CryptonFS {
                 || (moved_stg.is_some() && !guard.manifest.contains_key(&old_rel));
             let _ = VaultManager::rename_path(&drive, &mvk, &old_rel, &new_rel);
             if was_dirty {
-                let has_writer = guard
-                    .open_handles
-                    .values()
-                    .any(|h| h.rel_path == new_rel && h.writing);
                 if !has_writer {
                     if let Some(ref stg) = moved_stg {
                         if let Some(work) = guard.queue_encrypt_for_staging(&new_rel, stg) {
@@ -1040,10 +1220,25 @@ impl Filesystem for CryptonFS {
                 guard.path_to_ino.insert(nk.clone(), ino);
                 guard.ino_to_path.insert(ino, nk);
             }
-            for h in guard.open_handles.values_mut() {
+            let mut writer_children: HashSet<String> = HashSet::new();
+            let handle_arcs: Vec<(u64, Arc<Mutex<OpenHandle>>)> = guard
+                .open_handles
+                .iter()
+                .map(|(&fh, h)| (fh, h.clone()))
+                .collect();
+            for (fh, h_arc) in handle_arcs {
+                let mut h = lock_unpoisoned(&h_arc);
                 if let Some(tail) = h.rel_path.strip_prefix(&old_prefix) {
                     let mapped_rel = format!("{new_prefix}{tail}");
-                    h.rel_path = mapped_rel;
+                    h.rel_path = mapped_rel.clone();
+                    guard.open_handle_rels.insert(fh, mapped_rel.clone());
+                    if let HandleBacking::Staging { writing: true, .. } = h.backing {
+                        writer_children.insert(mapped_rel);
+                    }
+                } else if h.rel_path.starts_with(&new_prefix) {
+                    if let HandleBacking::Staging { writing: true, .. } = h.backing {
+                        writer_children.insert(h.rel_path.clone());
+                    }
                 }
             }
             let dirty_children: Vec<String> = guard
@@ -1058,11 +1253,7 @@ impl Filesystem for CryptonFS {
                 guard.write_generations.insert(old_child.clone(), og);
                 let tail = &old_child[old_prefix.len()..];
                 let new_child = format!("{new_prefix}{tail}");
-                let has_writer = guard
-                    .open_handles
-                    .values()
-                    .any(|h| h.rel_path == new_child && h.writing);
-                if has_writer {
+                if writer_children.contains(&new_child) {
                     guard.dirty_staging.insert(new_child);
                 } else if let Some(stg) = guard.find_staging_file(&new_child) {
                     if let Some(work) = guard.queue_encrypt_for_staging(&new_child, &stg) {
@@ -1080,7 +1271,7 @@ impl Filesystem for CryptonFS {
             guard.manifest = m;
         }
         guard.init_virtual_dirs();
-        guard.change_seq += 1;
+        guard.bump_change();
         drop(guard);
         for (r, sp, mt, gen) in pending_reschedules {
             self.schedule_async_encrypt(r, sp, mt, gen);
@@ -1089,70 +1280,161 @@ impl Filesystem for CryptonFS {
     }
 
     fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
-        let mut guard = self.inner.lock().unwrap();
         let acc = flags & libc::O_ACCMODE;
         let wants_write = acc != libc::O_RDONLY || (flags & (libc::O_CREAT | libc::O_TRUNC | libc::O_APPEND)) != 0;
-        if guard.read_only && wants_write {
-            reply.error(libc::EROFS);
-            return;
+        let trunc = (flags & libc::O_TRUNC) != 0;
+
+        enum OpenPlan {
+            Staged(PathBuf),
+            Stream {
+                rel: String,
+                drive_path: PathBuf,
+                mvk: SecretKey,
+                rec: FileRecord,
+            },
+            Materialize {
+                rel: String,
+                drive_path: PathBuf,
+                mvk: SecretKey,
+                rec: FileRecord,
+                target: PathBuf,
+            },
         }
-        let Some(rel) = guard.ino_to_path.get(&ino).cloned() else {
-            reply.error(libc::ENOENT);
-            return;
-        };
 
-        let staging_path = if let Some(p) = guard.find_staging_file(&rel) {
-            if (flags & libc::O_TRUNC) != 0 {
-                let _ = File::create(&p);
+        let (rel, plan) = {
+            let guard = lock_unpoisoned(&self.inner);
+            if guard.read_only && wants_write {
+                reply.error(libc::EROFS);
+                return;
             }
-            p
-        } else if let Some(rec) = guard.manifest.get(&rel).cloned() {
-            let use_disk = guard.ram_limit > 0 && rec.size > guard.ram_limit;
-            let p = guard.staging_path(&rel, true, use_disk);
-            if (flags & libc::O_TRUNC) != 0 {
-                let _ = File::create(&p);
-            } else if let Ok(enc_p) = VaultManager::resolve_encrypted_path(&guard.drive_path, &rec, &rel) {
-                if let Ok(fk) = derive_file_key(&guard.mvk, &rec.file_id) {
-                    if let Ok(mut fi) = File::open(enc_p) {
-                        if let Ok(mut fo) = File::create(&p) {
-                            let _ = decrypt_stream(&mut fi, &mut fo, &fk);
-                        }
-                    }
+            let Some(rel) = guard.ino_to_path.get(&ino).cloned() else {
+                reply.error(libc::ENOENT);
+                return;
+            };
+            if let Some(p) = guard.find_staging_file(&rel) {
+                if wants_write && trunc {
+                    let _ = File::create(&p);
+                    ensure_private_file(&p);
                 }
-            }
-            ensure_private_file(&p);
-            p
-        } else {
-            reply.error(libc::ENOENT);
-            return;
-        };
-
-        let file = match OpenOptions::new()
-            .read(true)
-            .write(wants_write)
-            .append((flags & libc::O_APPEND) != 0)
-            .mode(0o600)
-            .open(&staging_path)
-        {
-            Ok(f) => f,
-            Err(_) => {
-                reply.error(libc::EIO);
+                (rel, OpenPlan::Staged(p))
+            } else if let Some(rec) = guard.manifest.get(&rel).cloned() {
+                if !wants_write {
+                    (
+                        rel.clone(),
+                        OpenPlan::Stream {
+                            rel,
+                            drive_path: guard.drive_path.clone(),
+                            mvk: guard.mvk.clone(),
+                            rec,
+                        },
+                    )
+                } else if trunc {
+                    let p = guard.staging_path(&rel, true, false);
+                    if File::create(&p).is_err() {
+                        reply.error(libc::EIO);
+                        return;
+                    }
+                    ensure_private_file(&p);
+                    (rel, OpenPlan::Staged(p))
+                } else {
+                    let use_disk = guard.ram_limit > 0 && rec.size > guard.ram_limit;
+                    let target = guard.staging_path(&rel, true, use_disk);
+                    (
+                        rel.clone(),
+                        OpenPlan::Materialize {
+                            rel,
+                            drive_path: guard.drive_path.clone(),
+                            mvk: guard.mvk.clone(),
+                            rec,
+                            target,
+                        },
+                    )
+                }
+            } else {
+                reply.error(libc::ENOENT);
                 return;
             }
         };
 
-        let fh = guard.fh_counter;
-        guard.fh_counter += 1;
-        guard.open_handles.insert(
-            fh,
-            OpenHandle {
-                file,
-                rel_path: rel,
-                staging_path,
-                writing: wants_write,
-            },
-        );
-        reply.opened(fh, 0);
+        match plan {
+            OpenPlan::Stream {
+                rel,
+                drive_path,
+                mvk,
+                rec,
+            } => {
+                let Ok(enc_p) = VaultManager::resolve_encrypted_path(&drive_path, &rec, &rel) else {
+                    reply.error(libc::EIO);
+                    return;
+                };
+                let Ok(fk) = derive_file_key(&mvk, &rec.file_id) else {
+                    reply.error(libc::EIO);
+                    return;
+                };
+                let Ok(reader) = VaultStreamReader::open(&enc_p, &fk, rec.size) else {
+                    reply.error(libc::EIO);
+                    return;
+                };
+                let mut guard = lock_unpoisoned(&self.inner);
+                let fh = guard.alloc_fh(rel, HandleBacking::Stream(reader));
+                reply.opened(fh, 0);
+            }
+            OpenPlan::Staged(staging_path) => {
+                let Ok(file) = OpenOptions::new()
+                    .read(true)
+                    .write(wants_write)
+                    .mode(0o600)
+                    .open(&staging_path)
+                else {
+                    reply.error(libc::EIO);
+                    return;
+                };
+                let mut guard = lock_unpoisoned(&self.inner);
+                let fh = guard.alloc_fh(
+                    rel,
+                    HandleBacking::Staging {
+                        file,
+                        staging_path,
+                        writing: wants_write,
+                    },
+                );
+                reply.opened(fh, 0);
+            }
+            OpenPlan::Materialize {
+                rel,
+                drive_path,
+                mvk,
+                rec,
+                target,
+            } => {
+                let staging_path = match self.materialize_to_staging(&drive_path, &mvk, &rec, &rel, &target) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        reply.error(err);
+                        return;
+                    }
+                };
+                let Ok(file) = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&staging_path)
+                else {
+                    reply.error(libc::EIO);
+                    return;
+                };
+                let mut guard = lock_unpoisoned(&self.inner);
+                let fh = guard.alloc_fh(
+                    rel,
+                    HandleBacking::Staging {
+                        file,
+                        staging_path,
+                        writing: true,
+                    },
+                );
+                reply.opened(fh, 0);
+            }
+        }
     }
 
     fn create(
@@ -1165,7 +1447,7 @@ impl Filesystem for CryptonFS {
         _flags: i32,
         reply: ReplyCreate,
     ) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock_unpoisoned(&self.inner);
         if guard.read_only {
             reply.error(libc::EROFS);
             return;
@@ -1194,18 +1476,15 @@ impl Filesystem for CryptonFS {
         for i in 1..parts.len() {
             guard.virtual_dirs.insert(parts[..i].join("/"));
         }
-        let fh = guard.fh_counter;
-        guard.fh_counter += 1;
-        guard.open_handles.insert(
-            fh,
-            OpenHandle {
+        let fh = guard.alloc_fh(
+            rel.clone(),
+            HandleBacking::Staging {
                 file,
-                rel_path: rel.clone(),
                 staging_path,
                 writing: true,
             },
         );
-        guard.change_seq += 1;
+        guard.bump_change();
         match guard.getattr_for_rel(&rel) {
             Some(attr) => reply.created(&TTL, &attr, 0, fh, 0),
             None => reply.error(libc::EIO),
@@ -1223,19 +1502,36 @@ impl Filesystem for CryptonFS {
         _lock_owner: Option<u64>,
         reply: ReplyData,
     ) {
-        let mut guard = self.inner.lock().unwrap();
-        let Some(h) = guard.open_handles.get_mut(&fh) else {
+        if offset < 0 {
+            reply.error(libc::EINVAL);
+            return;
+        }
+        let handle_arc = {
+            let guard = lock_unpoisoned(&self.inner);
+            guard.open_handles.get(&fh).cloned()
+        };
+        let Some(handle_arc) = handle_arc else {
             reply.error(libc::EBADF);
             return;
         };
-        if h.file.seek(SeekFrom::Start(offset as u64)).is_err() {
-            reply.error(libc::EIO);
-            return;
-        }
-        let mut buf = vec![0u8; size as usize];
-        match h.file.read(&mut buf) {
-            Ok(n) => reply.data(&buf[..n]),
-            Err(_) => reply.error(libc::EIO),
+        let read_sz = (size as usize).min(16 * 1024 * 1024);
+        let mut h = lock_unpoisoned(&handle_arc);
+        match h.backing {
+            HandleBacking::Stream(ref mut reader) => match reader.read_at(offset as u64, read_sz) {
+                Ok(data) => reply.data(&data),
+                Err(_) => reply.error(libc::EIO),
+            },
+            HandleBacking::Staging { ref mut file, .. } => {
+                if file.seek(SeekFrom::Start(offset as u64)).is_err() {
+                    reply.error(libc::EIO);
+                    return;
+                }
+                let mut buf = vec![0u8; read_sz];
+                match file.read(&mut buf) {
+                    Ok(n) => reply.data(&buf[..n]),
+                    Err(_) => reply.error(libc::EIO),
+                }
+            }
         }
     }
 
@@ -1251,26 +1547,46 @@ impl Filesystem for CryptonFS {
         _lock_owner: Option<u64>,
         reply: ReplyWrite,
     ) {
-        let mut guard = self.inner.lock().unwrap();
-        if guard.read_only {
-            reply.error(libc::EROFS);
+        if offset < 0 {
+            reply.error(libc::EINVAL);
             return;
         }
-        if !guard.open_handles.contains_key(&fh) {
+        let handle_arc = {
+            let mut guard = lock_unpoisoned(&self.inner);
+            if guard.read_only {
+                reply.error(libc::EROFS);
+                return;
+            }
+            if !guard.open_handles.contains_key(&fh) {
+                reply.error(libc::EBADF);
+                return;
+            }
+            let end_pos = (offset as u64).saturating_add(data.len() as u64);
+            guard.maybe_spill_to_disk(fh, end_pos);
+            guard.open_handles.get(&fh).cloned()
+        };
+        let Some(handle_arc) = handle_arc else {
             reply.error(libc::EBADF);
             return;
-        }
-        let end_pos = (offset as u64).saturating_add(data.len() as u64);
-        guard.maybe_spill_to_disk(fh, end_pos);
-        let h = guard.open_handles.get_mut(&fh).unwrap();
-        h.writing = true;
-        if h.file.seek(SeekFrom::Start(offset as u64)).is_err() {
-            reply.error(libc::EIO);
-            return;
-        }
-        match h.file.write(data) {
-            Ok(n) => reply.written(n as u32),
-            Err(_) => reply.error(libc::EIO),
+        };
+        let mut h = lock_unpoisoned(&handle_arc);
+        match h.backing {
+            HandleBacking::Staging {
+                ref mut file,
+                ref mut writing,
+                ..
+            } => {
+                *writing = true;
+                if file.seek(SeekFrom::Start(offset as u64)).is_err() {
+                    reply.error(libc::EIO);
+                    return;
+                }
+                match file.write(data) {
+                    Ok(n) => reply.written(n as u32),
+                    Err(_) => reply.error(libc::EIO),
+                }
+            }
+            HandleBacking::Stream(_) => reply.error(libc::EBADF),
         }
     }
 
@@ -1285,16 +1601,49 @@ impl Filesystem for CryptonFS {
         reply: ReplyEmpty,
     ) {
         let work = {
-            let mut guard = self.inner.lock().unwrap();
-            let Some(mut h) = guard.open_handles.remove(&fh) else {
+            let mut guard = lock_unpoisoned(&self.inner);
+            guard.open_handle_rels.remove(&fh);
+            let Some(handle_arc) = guard.open_handles.remove(&fh) else {
                 reply.ok();
                 return;
             };
-            let _ = h.file.flush();
-            if h.writing && h.staging_path.is_file() && !guard.read_only {
-                guard.queue_encrypt_for_staging(&h.rel_path, &h.staging_path)
-            } else {
-                None
+            let mut h = lock_unpoisoned(&handle_arc);
+            let rel_path = h.rel_path.clone();
+            match h.backing {
+                HandleBacking::Staging {
+                    ref mut file,
+                    ref staging_path,
+                    writing,
+                } => {
+                    let _ = file.flush();
+                    let stg_clone = staging_path.clone();
+                    drop(h);
+                    drop(handle_arc);
+                    if writing && stg_clone.is_file() && !guard.read_only {
+                        guard.queue_encrypt_for_staging(&rel_path, &stg_clone)
+                    } else {
+                        let still_open = guard.open_handle_rels.values().any(|r| r == &rel_path);
+                        if !still_open
+                            && !guard.dirty_staging.contains(&rel_path)
+                            && guard.manifest.contains_key(&rel_path)
+                            && stg_clone.is_file()
+                        {
+                            let roots: Vec<PathBuf> = guard
+                                .staging_roots()
+                                .into_iter()
+                                .map(Path::to_path_buf)
+                                .collect();
+                            let _ = fs::remove_file(&stg_clone);
+                            cleanup_empty_staging_parents(&roots, &stg_clone);
+                        }
+                        None
+                    }
+                }
+                HandleBacking::Stream(_) => {
+                    drop(h);
+                    drop(handle_arc);
+                    None
+                }
             }
         };
 
@@ -1306,7 +1655,7 @@ impl Filesystem for CryptonFS {
 
     fn statfs(&mut self, _req: &Request<'_>, _ino: u64, reply: ReplyStatfs) {
         let drive_str = {
-            let guard = self.inner.lock().unwrap();
+            let guard = lock_unpoisoned(&self.inner);
             guard.drive_path.to_string_lossy().into_owned()
         };
         let Ok(cstr) = std::ffi::CString::new(drive_str) else {
@@ -1334,6 +1683,7 @@ impl Filesystem for CryptonFS {
 struct ActiveMount {
     mountpoint: PathBuf,
     inner: Arc<Mutex<FsInner>>,
+    tracker: FlushTracker,
     session: Option<BackgroundSession>,
 }
 
@@ -1347,9 +1697,12 @@ impl VaultMountService {
     }
 
     pub fn get_flush_status() -> FlushStatus {
-        let guard = ACTIVE_MOUNT.lock().unwrap();
-        if let Some(m) = guard.as_ref() {
-            return CryptonFS::flush_status(&m.inner);
+        let tracker = {
+            let guard = lock_unpoisoned(&ACTIVE_MOUNT);
+            guard.as_ref().map(|m| m.tracker.clone())
+        };
+        if let Some(t) = tracker {
+            return t.status();
         }
         FlushStatus {
             is_flushing: false,
@@ -1360,20 +1713,75 @@ impl VaultMountService {
     }
 
     pub fn update_ram_limit(limit_mb: u64) {
-        let guard = ACTIVE_MOUNT.lock().unwrap();
+        let guard = lock_unpoisoned(&ACTIVE_MOUNT);
         if let Some(m) = guard.as_ref() {
             CryptonFS::update_ram_limit(&m.inner, limit_mb);
         }
     }
 
     pub fn reload_manifest() {
-        let guard = ACTIVE_MOUNT.lock().unwrap();
+        let guard = lock_unpoisoned(&ACTIVE_MOUNT);
         if let Some(m) = guard.as_ref() {
-            let mut inner = m.inner.lock().unwrap();
+            let mut inner = lock_unpoisoned(&m.inner);
             if let Ok(manifest) = VaultManager::load_manifest(&inner.drive_path, &inner.mvk) {
                 inner.manifest = manifest;
                 inner.init_virtual_dirs();
-                inner.change_seq += 1;
+
+                let roots: Vec<PathBuf> = inner
+                    .staging_roots()
+                    .into_iter()
+                    .map(Path::to_path_buf)
+                    .collect();
+                let mut stale_files = Vec::new();
+                for root in &roots {
+                    if root.is_dir() {
+                        let mut stack = vec![root.clone()];
+                        while let Some(dir) = stack.pop() {
+                            if let Ok(rd) = fs::read_dir(&dir) {
+                                for ent in rd.flatten() {
+                                    let p = ent.path();
+                                    if p.is_dir() {
+                                        stack.push(p);
+                                    } else if p.is_file() {
+                                        if let Ok(rel_p) = p.strip_prefix(root) {
+                                            let rel = rel_p.to_string_lossy().replace('\\', "/");
+                                            let in_use = inner.open_handle_rels.values().any(|r| r == &rel);
+                                            if !in_use
+                                                && !inner.dirty_staging.contains(&rel)
+                                                && !inner.manifest.contains_key(&rel)
+                                            {
+                                                stale_files.push(p);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for p in stale_files {
+                    let _ = fs::remove_file(&p);
+                    cleanup_empty_staging_parents(&roots, &p);
+                }
+
+                let active = inner.all_active_files();
+                let dead_inos: Vec<(String, u64)> = inner
+                    .path_to_ino
+                    .iter()
+                    .filter(|(rel, &ino)| {
+                        ino != FUSE_ROOT_ID
+                            && !rel.is_empty()
+                            && !active.contains(*rel)
+                            && !inner.virtual_dirs.contains(*rel)
+                    })
+                    .map(|(rel, &ino)| (rel.clone(), ino))
+                    .collect();
+                for (rel, ino) in dead_inos {
+                    inner.path_to_ino.remove(&rel);
+                    inner.ino_to_path.remove(&ino);
+                }
+
+                inner.bump_change();
             }
         }
     }
@@ -1393,12 +1801,21 @@ impl VaultMountService {
         let hash_hex = hex::encode(Sha256::digest(drive_path.to_string_lossy().as_bytes()));
         let drive_hash = &hash_hex[..10];
         let shm = PathBuf::from(format!("/dev/shm/crypton_{drive_hash}"));
-        let tmp = VaultManager::get_crypton_dir(drive_path)
-            .join("tmp")
-            .join(format!("stg_{drive_hash}"));
-        for d in [shm, tmp] {
-            if d.is_dir() {
-                let _ = fs::remove_dir_all(d);
+        if shm.is_dir() {
+            let _ = fs::remove_dir_all(shm);
+        }
+        let tmp_root = VaultManager::get_crypton_dir(drive_path).join("tmp");
+        if tmp_root.is_dir() {
+            if let Ok(rd) = fs::read_dir(&tmp_root) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        let name = ent.file_name().to_string_lossy().into_owned();
+                        if name.starts_with("stg_") {
+                            let _ = fs::remove_dir_all(p);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1418,7 +1835,7 @@ impl VaultMountService {
         fs::create_dir_all(&mp)?;
 
         let fs = CryptonFS::new(drive_path, mvk, None, read_only)?;
-        let shared = fs.clone_shared();
+        let (shared, tracker) = fs.clone_shared();
         let mut opts = vec![MountOption::FSName("crypton".to_string())];
         if read_only {
             opts.push(MountOption::RO);
@@ -1427,10 +1844,11 @@ impl VaultMountService {
         let session = fuser::spawn_mount2(fs, &mp, &opts)
             .map_err(|e| VaultError::Other(format!("Failed to mount FUSE at {}: {e}", mp.display())))?;
 
-        let mut guard = ACTIVE_MOUNT.lock().unwrap();
+        let mut guard = lock_unpoisoned(&ACTIVE_MOUNT);
         *guard = Some(ActiveMount {
             mountpoint: mp.clone(),
             inner: shared,
+            tracker,
             session: Some(session),
         });
         Ok(mp)
@@ -1438,12 +1856,12 @@ impl VaultMountService {
 
     pub fn unmount(mountpoint: &Path) -> bool {
         let active = {
-            let mut guard = ACTIVE_MOUNT.lock().unwrap();
+            let mut guard = lock_unpoisoned(&ACTIVE_MOUNT);
             guard.take()
         };
         if let Some(mut m) = active {
             drop(m.session.take());
-            CryptonFS::cleanup_inner(&m.inner);
+            CryptonFS::cleanup_inner(&m.inner, &m.tracker);
             let _ = fs::remove_dir(&m.mountpoint);
         }
         for cmd_args in [

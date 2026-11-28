@@ -40,6 +40,15 @@ fn vault_init_add_stream_copy_rename_delete_rotate() -> Result<()> {
         &payload[(CHUNK_SIZE * 2 - 100)..(CHUNK_SIZE * 2 + 412)]
     );
 
+    // Interleaved backward/forward seeks (MP4 audio/video demux pattern) hit LRU cache cleanly
+    assert_eq!(reader.read_at(100, 256)?, payload[100..356]);
+    assert_eq!(
+        reader.read_at((CHUNK_SIZE * 3) as u64, 777)?,
+        payload[CHUNK_SIZE * 3..CHUNK_SIZE * 3 + 777]
+    );
+    assert_eq!(reader.read_at(100, 256)?, payload[100..356]);
+    assert_eq!(reader.read_at(rec.size + 10, 64)?, Vec::<u8>::new());
+
     // Copy + Empty folder + Rename + Orphan GC
     VaultManager::create_folder(drive, &mvk, "docs/EmptySub")?;
     assert_eq!(VaultManager::copy_path(drive, &mvk, "docs", "docs_copy")?, 1);

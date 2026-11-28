@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "crypton-app"
-version = "2.1.0"
+version = "2.1.2"
 dependencies = [
  "clap",
  "crypton-core",
@@ -714,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "crypton-core"
-version = "2.1.0"
+version = "2.1.2"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "crypton-fuse"
-version = "2.1.0"
+version = "2.1.2"
 dependencies = [
  "crypton-core",
  "fuser",
@@ -747,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "crypton-sync"
-version = "2.1.0"
+version = "2.1.2"
 dependencies = [
  "aes-gcm",
  "crypton-core",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "crypton-win"
-version = "2.1.0"
+version = "2.1.2"
 dependencies = [
  "crypton-core",
  "hex",

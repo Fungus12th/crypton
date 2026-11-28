@@ -1,6 +1,16 @@
-# Crypton v2.1.0 — Full Rust + egui Rewrite
+# Crypton v2.1.2 — Linux FUSE Streaming & UI Fixes
 
-Crypton **v2.1.0** is a complete native rewrite of the entire codebase in **Rust** with an **`egui` (`eframe`)** desktop interface—replacing the legacy Python/Tkinter/PyInstaller runtime while maintaining **100% binary compatibility** with existing `v1.1.x` `.crypton` vaults.
+### Fixes in v2.1.2
+- **Instant Zero-Disk FUSE Streaming for Videos & Large Files (`crypton-fuse` + `crypton-core`):** Read-only opens on Linux `Vault_Unlocked` now stream directly on-demand through an 8-chunk LRU `VaultStreamReader` instead of decrypting the whole file synchronously to `.crypton/tmp/` while holding the global FUSE mutex. Seeking/watching large MP4/MKV videos (`450+ MB`) starts instantaneously with zero USB write amplification and zero GUI freezes.
+- **Non-Blocking FUSE Handles & Automatic Post-Flush Staging Cleanup:** Moved file I/O (`read`/`write`) and `FlushTracker` polling off the global `FsInner` lock, switched write materialization to 256 KiB buffered atomic staging outside the main mutex, prevented `O_APPEND` from overriding explicit write offsets, and pruned finished write-staging files immediately after background encryption completes.
+- **Linux Dashboard Cleanup (`crypton-app`):** Restricted the `Open Built-in Crypton Explorer (RAM Preview / >50 MB Files)` button strictly to Windows (`cfg!(target_os = "windows")`), keeping Linux focused on native FUSE (`Open Vault Folder in OS File Manager`).
+- **Live Integrity Verification & Orphan Cleanup Sync:** `Verify Integrity` and `Prune Orphans` now update the live status banner (clearing the stale startup warning immediately), trigger `VaultMountBridge::reload_manifest()`, and purge dead inodes/staging artifacts from `Vault_Unlocked` without needing to lock and unlock.
+
+---
+
+# Crypton v2.1.1 — Full Rust + egui Rewrite
+
+Crypton **v2.1.1** is a complete native rewrite of the entire codebase in **Rust** with an **`egui` (`eframe`)** desktop interface—replacing the legacy Python/Tkinter/PyInstaller runtime while maintaining **100% binary compatibility** with existing `v1.1.x` `.crypton` vaults.
 
 ### Highlights
 

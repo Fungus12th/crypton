@@ -282,6 +282,8 @@ pub fn decrypt_stream<R: Read, W: Write>(
     Ok(total_plaintext)
 }
 
+const STREAM_CACHE_SLOTS: usize = 8;
+
 /// Seekable on-demand O(1) decrypting reader over chunked AES-256-GCM files.
 pub struct VaultStreamReader {
     file: std::fs::File,
@@ -289,13 +291,15 @@ pub struct VaultStreamReader {
     base_nonce: [u8; 8],
     pub file_size: u64,
     pos: u64,
-    cached_chunk_idx: Option<u32>,
-    cached_chunk_data: Vec<u8>,
+    chunk_cache: Vec<(u32, Vec<u8>)>,
 }
 
 impl Drop for VaultStreamReader {
     fn drop(&mut self) {
-        self.cached_chunk_data.zeroize();
+        for (_, buf) in &mut self.chunk_cache {
+            buf.zeroize();
+        }
+        self.chunk_cache.clear();
     }
 }
 
@@ -314,24 +318,26 @@ impl VaultStreamReader {
             base_nonce,
             file_size,
             pos: 0,
-            cached_chunk_idx: None,
-            cached_chunk_data: Vec::new(),
+            chunk_cache: Vec::with_capacity(STREAM_CACHE_SLOTS),
         })
     }
 
     fn get_chunk(&mut self, chunk_idx: u32) -> Result<&[u8]> {
-        if self.cached_chunk_idx == Some(chunk_idx) {
-            return Ok(&self.cached_chunk_data);
+        if let Some(pos) = self.chunk_cache.iter().position(|(idx, _)| *idx == chunk_idx) {
+            let last = self.chunk_cache.len() - 1;
+            if pos != last {
+                let entry = self.chunk_cache.remove(pos);
+                self.chunk_cache.push(entry);
+            }
+            return Ok(&self.chunk_cache.last().unwrap().1);
         }
+
         let stride = (FRAME_HDR_LEN + CHUNK_SIZE + GCM_TAG_LEN) as u64;
         let frame_offset = 8u64 + (chunk_idx as u64) * stride;
         self.file.seek(SeekFrom::Start(frame_offset))?;
         let mut hdr = [0u8; FRAME_HDR_LEN];
         if read_exact_or_eof(&mut self.file, &mut hdr)? < FRAME_HDR_LEN {
-            self.cached_chunk_data.zeroize();
-            self.cached_chunk_data.clear();
-            self.cached_chunk_idx = Some(chunk_idx);
-            return Ok(&self.cached_chunk_data);
+            return Ok(&[]);
         }
         let c_idx = u32::from_be_bytes(hdr[..4].try_into().unwrap());
         let is_last = hdr[4];
@@ -341,10 +347,7 @@ impl VaultStreamReader {
         }
         let mut enc_buf = vec![0u8; chunk_len];
         if read_exact_or_eof(&mut self.file, &mut enc_buf)? < chunk_len {
-            self.cached_chunk_data.zeroize();
-            self.cached_chunk_data.clear();
-            self.cached_chunk_idx = Some(chunk_idx);
-            return Ok(&self.cached_chunk_data);
+            return Ok(&[]);
         }
 
         let nonce = make_chunk_nonce(&self.base_nonce, c_idx);
@@ -360,10 +363,12 @@ impl VaultStreamReader {
             )
             .map_err(|_| VaultError::Crypto("AES-GCM chunk authentication failed".into()))?;
 
-        self.cached_chunk_data.zeroize();
-        self.cached_chunk_data = decrypted;
-        self.cached_chunk_idx = Some(chunk_idx);
-        Ok(&self.cached_chunk_data)
+        if self.chunk_cache.len() >= STREAM_CACHE_SLOTS {
+            let (_, mut evicted) = self.chunk_cache.remove(0);
+            evicted.zeroize();
+        }
+        self.chunk_cache.push((chunk_idx, decrypted));
+        Ok(&self.chunk_cache.last().unwrap().1)
     }
 
     pub fn read_at(&mut self, offset: u64, size: usize) -> Result<Vec<u8>> {
