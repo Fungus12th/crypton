@@ -12,6 +12,7 @@ env/
 # Packaging / Distribution / Binaries
 dist/
 build/
+/target/
 *.egg-info/
 *.egg
 *.exe

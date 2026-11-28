@@ -18,45 +18,34 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-      - name: Install Linux system libs
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux FUSE3 & GUI system libs
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfuse2 fuse3 python3-tk xvfb
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e . pytest
-      - name: Run tests (Linux)
-        if: runner.os == 'Linux'
-        run: xvfb-run -a python -m pytest -q
-      - name: Run tests (Windows)
-        if: runner.os == 'Windows'
-        run: python -m pytest -q
+          sudo apt-get install -y libfuse3-dev fuse3 pkg-config libx11-dev libgl1 libegl1
+      - name: Run full workspace tests
+        run: cargo test --workspace --no-fail-fast
 
   build-linux:
     needs: verify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-      - name: Install Linux libs & PyInstaller
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux FUSE3 & GUI system libs
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfuse2 fuse3 python3-tk
-          python -m pip install --upgrade pip
-          python -m pip install -e . pyinstaller
-      - name: Build Linux executable
+          sudo apt-get install -y libfuse3-dev fuse3 pkg-config libx11-dev libgl1 libegl1
+      - name: Build Linux release executable
         run: |
-          pyinstaller crypton-linux.spec --noconfirm
+          cargo build --release --bin crypton
+          mkdir -p dist
+          cp target/release/crypton dist/crypton-linux.exe
           chmod +x dist/crypton-linux.exe
+          ./dist/crypton-linux.exe --version
           ./dist/crypton-linux.exe --help
       - uses: actions/upload-artifact@v4
         with:
@@ -68,18 +57,16 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-      - name: Install dependencies & PyInstaller
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Windows release executable
+        shell: pwsh
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e . pyinstaller
-      - name: Build Windows executable
-        shell: cmd
-        run: |
-          python -m PyInstaller crypton-windows.spec --noconfirm
+          cargo build --release --bin crypton
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item -Force target\release\crypton.exe dist\crypton-windows.exe
+          .\dist\crypton-windows.exe --version
+          .\dist\crypton-windows.exe --help
       - uses: actions/upload-artifact@v4
         with:
           name: crypton-windows-dist
@@ -90,6 +77,7 @@ jobs:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -99,18 +87,11 @@ jobs:
           cp artifacts/crypton-linux-dist/crypton-linux.exe release-files/
           cp artifacts/crypton-windows-dist/crypton-windows.exe release-files/
           (cd release-files && sha256sum crypton-linux.exe crypton-windows.exe > SHA256SUMS.txt)
-      - name: Remove legacy renamed assets if tag release already exists
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          for old in crypton-linux Crypton.exe; do
-            gh release delete-asset "$TAG" "$old" --repo "$REPO" -y 2>/dev/null || true
-          done
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          name: "Crypton ${{ github.ref_name }} (Rust + egui)"
+          body_path: CHANGELOG.md
           generate_release_notes: true
           files: |
             release-files/crypton-linux.exe
