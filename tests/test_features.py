@@ -806,13 +806,25 @@ def test_webdav_staged_copy_does_not_leak_buffer(temp_vault):
         provider.shutdown()
 
 
+def _focus_canvas_for_test(root, explorer):
+    """Ensure mapped focus reaches tiles canvas cleanly even on bare X11/Xvfb without a WM."""
+    root.update()
+    try:
+        root.deiconify()
+        root.focus_force()
+        explorer.tiles_scroll._parent_canvas.focus_force()
+    except Exception:
+        explorer.tiles_scroll._parent_canvas.focus_set()
+    root.update()
+
+
 def test_explorer_keyboard_shortcuts_from_tile_focus(temp_vault):
     """Verify Ctrl+A works in Tiles view without manually focusing the root Explorer frame."""
     import customtkinter as ctk
 
     tmp_dir, mvk, _password, _ = temp_vault
     root = ctk.CTk()
-    root.geometry("700x450+20000+20000")
+    root.geometry("700x450+80+80")
     try:
         entries = [
             VaultEntry(name="alpha.txt", rel_path="alpha.txt", is_dir=False, size=100),
@@ -824,9 +836,7 @@ def test_explorer_keyboard_shortcuts_from_tile_focus(temp_vault):
             list_folders_tree_cb=lambda: [],
         )
         explorer.pack(fill="both", expand=True)
-        root.update()
-        explorer.tiles_scroll._parent_canvas.focus_set()
-        root.update()
+        _focus_canvas_for_test(root, explorer)
         target = root.focus_get()
         assert target is not None
         assert explorer._selected_paths == set()
@@ -903,7 +913,7 @@ def test_explorer_cut_paste_and_cancel_button(temp_vault):
     import customtkinter as ctk
 
     root = ctk.CTk()
-    root.geometry("820x520+20000+20000")
+    root.geometry("820x520+80+80")
     moved_calls = []
     cancelled = []
     try:
@@ -925,8 +935,7 @@ def test_explorer_cut_paste_and_cancel_button(temp_vault):
         root.update()
 
         explorer._selected_paths = {"move_me.txt"}
-        explorer.tiles_scroll._parent_canvas.focus_set()
-        root.update()
+        _focus_canvas_for_test(root, explorer)
         target = root.focus_get()
         assert target is not None
 
@@ -935,9 +944,7 @@ def test_explorer_cut_paste_and_cancel_button(temp_vault):
         assert len(explorer._cut_entries) == 1
 
         explorer.navigate_to("TargetDir")
-        root.update()
-        explorer.tiles_scroll._parent_canvas.focus_set()
-        root.update()
+        _focus_canvas_for_test(root, explorer)
         root.focus_get().event_generate("<Control-v>")
         root.update()
         assert moved_calls == [(["move_me.txt"], "TargetDir")]
@@ -1208,7 +1215,7 @@ def test_explorer_copy_paste_and_unique_names():
     assert CryptonApp._unique_copy_rel_path("Sub", "report.pdf", {"report.pdf", "report - Copy.pdf"}, False) == "Sub/report - Copy (2).pdf"
 
     root = ctk.CTk()
-    root.geometry("820x520+20000+20000")
+    root.geometry("820x520+80+80")
     copied_calls = []
     try:
         entries_map = {
@@ -1229,17 +1236,14 @@ def test_explorer_copy_paste_and_unique_names():
         root.update()
 
         explorer._selected_paths = {"doc.txt"}
-        explorer.tiles_scroll._parent_canvas.focus_set()
-        root.update()
+        _focus_canvas_for_test(root, explorer)
         root.focus_get().event_generate("<Control-c>")
         root.update()
         assert len(explorer._copy_entries) == 1
         assert explorer._cut_entries == []
 
         explorer.navigate_to("TargetDir")
-        root.update()
-        explorer.tiles_scroll._parent_canvas.focus_set()
-        root.update()
+        _focus_canvas_for_test(root, explorer)
         root.focus_get().event_generate("<Control-v>")
         root.update()
         assert copied_calls == [(["doc.txt"], "TargetDir")]
