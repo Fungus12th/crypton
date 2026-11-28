@@ -69,7 +69,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='crypton-linux',
+    name='crypton-linux.exe',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

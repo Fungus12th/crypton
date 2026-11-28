@@ -57,8 +57,8 @@ README_TEXT = """=============================================================
 This drive is protected with Crypton encryption.
 
 To unlock your files:
-- On Linux: Run './crypton-linux unlock .' or use the Crypton GUI.
-- On Windows: Run 'Crypton.exe' (or 'crypton-windows.exe unlock .')
+- On Linux: Run './crypton-linux.exe' (or './crypton-linux.exe unlock .')
+- On Windows: Double-click 'crypton-windows.exe' (or 'crypton-windows.exe unlock .')
 - On CLI: Use 'crypton unlock <mount_path>'
 
 Your files are encrypted using Argon2id and AES-256-GCM.

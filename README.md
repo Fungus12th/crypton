@@ -81,8 +81,8 @@ Budget USB flash drives formatted as FAT32 suffer heavily from fragmented 4 KB r
 
 ### Option 1: Portable Binary from Releases
 Download the latest release binary directly onto your USB drive:
-- **Windows**: Double-click `Crypton.exe`.
-- **Linux**: Make executable (or keep the `.exe` suffix on FAT32 USB drives mounted with `showexec`) and run `./crypton-linux` or `./crypton-linux.exe`.
+- **Windows**: Double-click `crypton-windows.exe`.
+- **Linux**: Run `./crypton-linux.exe` directly from your USB drive (keeping `.exe` ensures FAT32 `showexec` mounts mark it executable automatically).
 
 ### Option 2: Run from Source
 ```bash
@@ -129,7 +129,7 @@ crypton sync /media/user/MY_USB --local
 # Run automated test suite
 python -m pytest -v
 
-# Build Linux binary (dist/crypton-linux)
+# Build Linux binary (dist/crypton-linux.exe)
 pyinstaller crypton-linux.spec --noconfirm
 ```
 
@@ -138,7 +138,7 @@ On Windows, run the included script (which runs `pytest` before compiling):
 build-windows.bat
 ```
 
-GitHub Actions in [.github/workflows/release.yml](.github/workflows/release.yml) also builds both `Crypton.exe` and `crypton-linux` automatically whenever a `v*` tag is pushed.
+GitHub Actions in [.github/workflows/release.yml](.github/workflows/release.yml) also builds both `crypton-windows.exe` and `crypton-linux.exe` automatically whenever a `v*` tag is pushed.
 
 ---
 

@@ -19,7 +19,7 @@ VSVersionInfo(
             StringStruct('FileDescription', 'Crypton - Portable Encrypted USB Vault'),
             StringStruct('FileVersion', '1.1.1.0'),
             StringStruct('InternalName', 'Crypton'),
-            StringStruct('OriginalFilename', 'Crypton.exe'),
+            StringStruct('OriginalFilename', 'crypton-windows.exe'),
             StringStruct('ProductName', 'Crypton'),
             StringStruct('ProductVersion', '1.1.1'),
           ]

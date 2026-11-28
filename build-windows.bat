@@ -51,14 +51,13 @@ if %errorlevel% equ 0 (
     echo  SUCCESS! Dist binary ready!
     echo ===================================================
     if exist "dist\crypton-windows.exe" (
-        copy /y "dist\crypton-windows.exe" "dist\Crypton.exe" >nul
         if exist "..\.crypton" (
-            copy /y "dist\crypton-windows.exe" "..\Crypton.exe" >nul
-            if exist "..\crypton-windows.exe" del /f /q "..\crypton-windows.exe"
+            copy /y "dist\crypton-windows.exe" "..\crypton-windows.exe" >nul
+            if exist "..\Crypton.exe" del /f /q "..\Crypton.exe"
         )
     )
     echo.
-    echo Done! Binary is at dist\Crypton.exe (and copied to parent USB root if present).
+    echo Done! Binary is at dist\crypton-windows.exe (and copied to parent USB root if present).
 ) else (
     echo.
     echo [ERROR] Build failed! Check the output above.
