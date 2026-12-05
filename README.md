@@ -24,7 +24,7 @@
 
 ---
 
-## 🌟 Overview
+## Overview
 
 **Crypton** is a portable, zero-installation encrypted vault designed to live directly on generic USB flash drives. Unlock, browse, edit, and stream your private files across Linux and Windows with **zero admin rights** and **zero plaintext leftover files**.
 
@@ -43,7 +43,7 @@ flowchart LR
 
 ---
 
-## 🚀 Key Features
+## Key Features
 
 - **In-App File Explorer UI**: `Details` and `Tiles` views, VS Code-style collapsible folder tree sidebar, editable `Z:\` path bar (`Ctrl+L` / `Alt+D`), cursor drag-box marquee & `Shift+Click` multi-select, **Copy (`Ctrl+C`)**, **Cut (`Ctrl+X`)**, **Paste (`Ctrl+V`)**, **Rename (`F2`)**, keyboard shortcuts, and **Zero-Footprint In-RAM Preview** for images and text/code.
 - **50 MB WebDAV Limit Bypass (Windows)**: Files larger than Windows WebClient's 50 MB limit (`0x800700DF`) upload, open, preview in RAM, or export directly inside Built-in Crypton Explorer with zero size restriction.
@@ -55,7 +55,7 @@ flowchart LR
 
 ---
 
-## 💾 RAM Write-Back Staging
+## RAM Write-Back Staging
 
 Budget USB flash drives formatted as FAT32 suffer heavily from fragmented 4 KB random writes and limited NAND write endurance. Crypton shields the drive with RAM-first staging:
 
@@ -64,7 +64,7 @@ Budget USB flash drives formatted as FAT32 suffer heavily from fragmented 4 KB r
 
 ---
 
-## 🔒 Security Architecture
+## Security Architecture
 
 | Security Layer | Specification | Implementation Detail |
 | :--- | :--- | :--- |
@@ -78,7 +78,7 @@ Budget USB flash drives formatted as FAT32 suffer heavily from fragmented 4 KB r
 
 ---
 
-## 📥 Getting Started
+## Getting Started
 
 ### Option 1: Portable Binary from Releases
 Download the latest release binary directly onto your USB drive:
@@ -110,7 +110,7 @@ cargo build --release --bin crypton
 
 ---
 
-## ☁️ Google Drive OAuth Setup (`client_secrets.json`)
+## Google Drive OAuth Setup (`client_secrets.json`)
 
 Because Crypton uses an OAuth Desktop client with the least-privilege `drive.file` scope and ships no hardcoded private secret:
 
@@ -123,7 +123,7 @@ Because Crypton uses an OAuth Desktop client with the least-privilege `drive.fil
 
 ---
 
-## 💻 Command-Line Interface
+## Command-Line Interface
 
 ```bash
 crypton init /media/user/MY_USB
@@ -139,7 +139,7 @@ crypton sync /media/user/MY_USB --local
 
 ---
 
-## ⚙️ Workspace Crates & CI/CD
+## Workspace Crates & CI/CD
 
 | Crate | Responsibility |
 | :--- | :--- |
