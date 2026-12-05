@@ -3,7 +3,8 @@ name: Release Binaries
 on:
   push:
     tags:
-      - "v*"
+      - "v[0-9]*.[0-9]*.[0-9]*"
+      - "!v.*"
   workflow_dispatch:
 
 permissions:
@@ -81,17 +82,27 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-      - name: Prepare checksums
+      - name: Prepare checksums and scoped release notes
         run: |
           mkdir -p release-files
           cp artifacts/crypton-linux-dist/crypton-linux.exe release-files/
           cp artifacts/crypton-windows-dist/crypton-windows.exe release-files/
           (cd release-files && sha256sum crypton-linux.exe crypton-windows.exe > SHA256SUMS.txt)
+          python3 - <<'PY'
+          import os, re
+          tag = os.environ.get("GITHUB_REF_NAME", "")
+          ver = tag.lstrip("v")
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          pattern = rf"(^# Crypton v?{re.escape(ver)}\b.*?)(?=\n---\s*\n# Crypton |\n# Crypton |\Z)"
+          m = re.search(pattern, text, re.S | re.M)
+          body = m.group(1).strip() if m else f"Release {tag}"
+          open("release-notes.md", "w", encoding="utf-8").write(body + "\n")
+          PY
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: "Crypton ${{ github.ref_name }} (Rust + egui)"
-          body_path: CHANGELOG.md
+          name: "Crypton ${{ github.ref_name }}"
+          body_path: release-notes.md
           generate_release_notes: true
           files: |
             release-files/crypton-linux.exe
